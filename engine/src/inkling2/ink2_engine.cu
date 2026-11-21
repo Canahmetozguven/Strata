@@ -25,7 +25,21 @@
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
+#ifdef STRATA_USE_HIP
+#include "ink2_wmma_gfx11.h"   // gfx11 WMMA behind the nvcuda::wmma names this file uses
+#else
 #include <mma.h>
+#endif
+#include <cuda_runtime.h>
+
+#ifdef STRATA_USE_HIP
+// per-thread default stream builds rename the symbol copies to their _spt variants, which take a plain address
+// (the C++ template overload that accepts the symbol itself is not provided for them)
+#undef cudaMemcpyToSymbol
+#undef cudaMemcpyToSymbolAsync
+#define cudaMemcpyToSymbol(symbol, ...) hipMemcpyToSymbol(static_cast<const void*>(&(symbol)), __VA_ARGS__)
+#define cudaMemcpyToSymbolAsync(symbol, ...) hipMemcpyToSymbolAsync(static_cast<const void*>(&(symbol)), __VA_ARGS__)
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -49,7 +63,9 @@
 namespace {
 
 using vec = std::vector<float>;
+#ifndef STRATA_USE_HIP
 namespace wmma = nvcuda::wmma;
+#endif
 using strata::image::StFile;
 using strata::image::StTensor;
 
@@ -2150,7 +2166,7 @@ void setup_offload() {
 }
 
 void alloc_state() {
-    CK(cudaMemcpyToSymbol(c_kvm, &E.kvm, sizeof(int)));
+    CK(cudaMemcpyToSymbol(c_kvm, &E.kvm, sizeof(int), 0, cudaMemcpyHostToDevice));
     E.nchunk_full = (E.ctx + CHUNK - 1) / CHUNK;
     for (int s = 0; s < NCALLS; ++s) {
         const int l = s < NL ? s : LOOP_BEGIN + (s - NL) % NLOOP;
