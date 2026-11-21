@@ -755,6 +755,250 @@ __global__ void k_attn_merge(const float* pm, const float* pl, const float* po, 
 }
 
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Decode attention for the int8 KV formats (--kv i8 / i8r), split over the keys (flash-decoding).  Differences from
+// k_attn_partial / k_attn_merge (kept for the f32 / f16 caches and as INK2_ATTN_OLD=1):
+//   * a block serves one KV head and all NREP = 3 query heads that share it: every K / V byte is read once
+//   * 16-byte loads (8 lanes per key row, 4 keys per warp step, up to 8 rows in flight per lane)
+//   * the work follows the current length (d_pos), not the allocated context: a block walks the chunks c = y, y + gridDim.y, ...
+//     below ceil(span / ACH); partials are indexed by chunk, the merge reads only the valid ones
+//   * the merge runs 4 chunk strides per head in parallel
+// Same arithmetic as before up to the summation order.
+constexpr int ATT2_FULL = 512, ATT2_SLIDE = 128;   // keys per partial: global / sliding-window layers (window 1024 -> at most 8)
+__device__ __forceinline__ void i8x16_to_f32(const uint4& u, float* x) {
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x[4 * i + 0] = (float) ((int) (w[i] << 24) >> 24);
+        x[4 * i + 1] = (float) ((int) (w[i] << 16) >> 24);
+        x[4 * i + 2] = (float) ((int) (w[i] << 8) >> 24);
+        x[4 * i + 3] = (float) ((int) w[i] >> 24);
+    }
+}
+__device__ __forceinline__ float half_lo16(uint32_t u) {
+    const unsigned short us = (unsigned short) (u & 0xffffu);
+    return __half2float(__ushort_as_half(us));
+}
+
+template <int ACH>
+__global__ void __launch_bounds__(256) k_attn_part2(const float* __restrict__ q, const int8_t* __restrict__ K, const int8_t* __restrict__ V,
+                                                    const __half* __restrict__ ksc, const __half* __restrict__ vsc, const float* __restrict__ rel,
+                                                    int cap, int window, const int* d_pos, int nstride, float* __restrict__ pm,
+                                                    float* __restrict__ pl, float* __restrict__ po) {
+    constexpr int NJ = ACH / 32;          // keys per lane group (8 lanes) and chunk
+    constexpr int UN = NJ < 8 ? NJ : 8;   // key rows in flight per lane
+    __shared__ __align__(16) float lg[NREP][ACH];
+    __shared__ float red[8][NREP][HD];
+    __shared__ float smx[NREP], ssum[NREP];
+    const int g = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, sub = lane & 7, grp = lane >> 3;
+    const int pos = *d_pos;
+    const int span = window > 0 ? min(pos + 1, window) : pos + 1;   // distances 0 .. span-1
+    const int nvalid = (span + ACH - 1) / ACH;
+    if ((int) blockIdx.y >= nvalid) return;
+    float qr[NREP][16];
+#pragma unroll
+    for (int hh = 0; hh < NREP; ++hh) {
+        const float4* q4 = reinterpret_cast<const float4*>(q + (size_t) (g * NREP + hh) * HD + sub * 16);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const float4 v = q4[u];
+            qr[hh][4 * u] = v.x; qr[hh][4 * u + 1] = v.y; qr[hh][4 * u + 2] = v.z; qr[hh][4 * u + 3] = v.w;
+        }
+    }
+    const float scale = rsqrtf((float) HD);
+    for (int c = blockIdx.y; c < nvalid; c += gridDim.y) {
+        const int d0 = c * ACH, n = min(ACH, span - d0);
+        const int r0 = (pos - d0) % cap;   // ring row of distance d0; distance d0 + k is row r0 - k (wrapped once)
+        // ---- q.k for the chunk
+#pragma unroll 1
+        for (int j0 = 0; j0 < NJ; j0 += UN) {
+            uint4 kr[UN];
+            uint32_t ks[UN];
+#pragma unroll
+            for (int u = 0; u < UN; ++u) {
+                const int k = wp * 4 + grp + 32 * (j0 + u);
+                int r = k < n ? r0 - k : r0;
+                if (r < 0) r += cap;
+                kr[u] = *reinterpret_cast<const uint4*>(K + (size_t) r * KVD + g * HD + sub * 16);
+                ks[u] = *reinterpret_cast<const uint32_t*>(ksc + (size_t) r * (KVD / KVG) + g * 2);
+            }
+#pragma unroll
+            for (int u = 0; u < UN; ++u) {
+                float x[16];
+                i8x16_to_f32(kr[u], x);
+                const float s = half_lo16(sub < 4 ? ks[u] : ks[u] >> 16);
+                float a[NREP];
+#pragma unroll
+                for (int hh = 0; hh < NREP; ++hh) {
+                    float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 16; i += 2) { a0 += qr[hh][i] * x[i]; a1 += qr[hh][i + 1] * x[i + 1]; }
+                    a[hh] = (a0 + a1) * s;
+                    a[hh] += __shfl_xor_sync(0xffffffffu, a[hh], 4);
+                    a[hh] += __shfl_xor_sync(0xffffffffu, a[hh], 2);
+                    a[hh] += __shfl_xor_sync(0xffffffffu, a[hh], 1);
+                }
+                const int k = wp * 4 + grp + 32 * (j0 + u);
+                if (!sub && k < n) {
+                    const int dist = d0 + k;
+#pragma unroll
+                    for (int hh = 0; hh < NREP; ++hh)
+                        lg[hh][k] = a[hh] * scale + (dist < EXTENT ? rel[(size_t) (g * NREP + hh) * EXTENT + dist] : 0.0f);
+                }
+            }
+        }
+        __syncthreads();
+        // ---- softmax of the chunk, one warp per query head
+        if (wp < NREP) {
+            float mx = -INFINITY;
+            for (int k = lane; k < n; k += 32) mx = fmaxf(mx, lg[wp][k]);
+            mx = warp_max(mx);
+            float s = 0.0f;
+            for (int k = lane; k < n; k += 32) { const float e = expf(lg[wp][k] - mx); lg[wp][k] = e; s += e; }
+            s = warp_sum(s);
+            if (!lane) { smx[wp] = mx; ssum[wp] = s; }
+        }
+        __syncthreads();
+        // ---- p.V
+        float acc[NREP][16];
+#pragma unroll
+        for (int hh = 0; hh < NREP; ++hh)
+#pragma unroll
+            for (int i = 0; i < 16; ++i) acc[hh][i] = 0.0f;
+#pragma unroll 1
+        for (int j0 = 0; j0 < NJ; j0 += UN) {
+            uint4 vr[UN];
+            uint32_t vs[UN];
+#pragma unroll
+            for (int u = 0; u < UN; ++u) {
+                const int k = wp * 4 + grp + 32 * (j0 + u);
+                int r = k < n ? r0 - k : r0;
+                if (r < 0) r += cap;
+                vr[u] = *reinterpret_cast<const uint4*>(V + (size_t) r * KVD + g * HD + sub * 16);
+                vs[u] = *reinterpret_cast<const uint32_t*>(vsc + (size_t) r * (KVD / KVG) + g * 2);
+            }
+#pragma unroll
+            for (int u = 0; u < UN; ++u) {
+                const int k = wp * 4 + grp + 32 * (j0 + u);
+                float x[16];
+                i8x16_to_f32(vr[u], x);
+                const float s = half_lo16(sub < 4 ? vs[u] : vs[u] >> 16);
+#pragma unroll
+                for (int hh = 0; hh < NREP; ++hh) {
+                    const float p = k < n ? lg[hh][k] * s : 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) acc[hh][i] += p * x[i];
+                }
+            }
+        }
+        // the 4 key groups of a warp, then the 8 warps through shared memory
+#pragma unroll
+        for (int hh = 0; hh < NREP; ++hh)
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                float v = acc[hh][i];
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                v += __shfl_xor_sync(0xffffffffu, v, 16);
+                acc[hh][i] = v;
+            }
+        if (grp == 0) {
+#pragma unroll
+            for (int hh = 0; hh < NREP; ++hh)
+#pragma unroll
+                for (int i = 0; i < 16; ++i) red[wp][hh][sub * 16 + i] = acc[hh][i];
+        }
+        __syncthreads();
+        for (int idx = tid; idx < NREP * HD; idx += 256) {
+            const int hh = idx / HD, d = idx % HD;
+            float o = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) o += red[w][hh][d];
+            po[((size_t) (g * NREP + hh) * nstride + c) * HD + d] = o;
+        }
+        if (tid < NREP) {
+            pm[(size_t) (g * NREP + tid) * nstride + c] = smx[tid];
+            pl[(size_t) (g * NREP + tid) * nstride + c] = ssum[tid];
+        }
+        __syncthreads();   // lg / red are reused by the next chunk
+    }
+}
+
+// orthonormal WHT of one 128-vector per group of 128 threads in a 512-thread block (all groups call together)
+__device__ __forceinline__ float wht128_g4(float x) {
+    __shared__ float r[4][128];
+    const int t = threadIdx.x & 127, gr = threadIdx.x >> 7;
+    __syncthreads();
+    r[gr][t] = x;
+#pragma unroll
+    for (int st = 1; st < 128; st <<= 1) {
+        __syncthreads();
+        const float a = r[gr][t], b = r[gr][t ^ st];
+        __syncthreads();
+        r[gr][t] = (t & st) ? b - a : a + b;
+    }
+    __syncthreads();
+    return r[gr][t] * 0.08838834764831845f;
+}
+
+// merge the valid chunks of each head with its sink logit (zero value); out[h][HD].  block = 512 = 4 chunk strides x 128 dims
+__global__ void __launch_bounds__(512) k_attn_merge2(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ po,
+                                                     int nstride, int ach, int window, const int* d_pos, const float* __restrict__ sink,
+                                                     const float* __restrict__ gate, float* __restrict__ out) {
+    __shared__ float os[4][HD], ls[4];
+    const int h = blockIdx.x, tid = threadIdx.x, d = tid & 127, gr = tid >> 7;
+    const int pos = *d_pos;
+    const int span = window > 0 ? min(pos + 1, window) : pos + 1;
+    const int nvalid = (span + ach - 1) / ach;
+    const float* pmh = pm + (size_t) h * nstride;
+    const float* plh = pl + (size_t) h * nstride;
+    const float* poh = po + (size_t) h * nstride * HD;
+    float mx = -INFINITY;
+    for (int c = tid; c < nvalid; c += 512) mx = fmaxf(mx, pmh[c]);
+    const float M = fmaxf(sink[h], block_max(mx));
+    float o = 0.0f, l = 0.0f;
+    for (int c = gr; c < nvalid; c += 4) {
+        const float f = expf(pmh[c] - M);
+        l += f * plh[c];
+        o += f * poh[(size_t) c * HD + d];
+    }
+    os[gr][d] = o;
+    if (!d) ls[gr] = l;
+    __syncthreads();
+    float a = 0.0f;
+    if (gr == 0) {
+        const float L = expf(sink[h] - M) + ls[0] + ls[1] + ls[2] + ls[3];
+        a = (os[0][d] + os[1][d] + os[2][d] + os[3][d]) / L;
+    }
+    if (c_kvm == 3) a = wht128_g4(a);   // rotated V: the output comes back with the same transform (groups 1-3 carry zeros)
+    if (gr == 0) out[h * HD + d] = a * (1.0f / (1.0f + expf(-gate[h * HD + d])));
+}
+
+// INK2_ATTN_CMP=1 (diagnostic): the new and the previous decode attention run on the same inputs; stat[0..3] = max |new - old|,
+// max |old|, sum |new - old|, sum |old| (global layers at +0, sliding layers at +4)
+__global__ void k_att_cmp(const float* __restrict__ a, const float* __restrict__ ref, float* stat) {
+    float md = 0.0f, mr = 0.0f, sd = 0.0f, sr = 0.0f;
+    for (int i = threadIdx.x; i < QD; i += blockDim.x) {
+        const float d = fabsf(a[i] - ref[i]), r = fabsf(ref[i]);
+        md = fmaxf(md, d); mr = fmaxf(mr, r); sd += d; sr += r;
+    }
+    md = block_max(md); mr = block_max(mr); sd = block_sum(sd); sr = block_sum(sr);
+    if (!threadIdx.x) {
+        atomicMax(reinterpret_cast<unsigned*>(stat), __float_as_uint(md));
+        atomicMax(reinterpret_cast<unsigned*>(stat + 1), __float_as_uint(mr));
+        atomicAdd(stat + 2, sd); atomicAdd(stat + 3, sr);
+    }
+}
+
+// INK2_ATTN_NOISE=eps (control experiment): multiplies the decode attention output by 1 + eps * u, u hashed from (index, position,
+// layer application) in [-1, 1] - fp32-rounding-sized noise, to see how the model reacts to a perturbation of that size
+__global__ void k_att_noise(float* a, float eps, const int* d_pos, int slot) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= QD) return;
+    uint32_t h = (uint32_t) i * 2654435761u ^ (uint32_t) *d_pos * 40503u ^ (uint32_t) slot * 2246822519u;
+    h ^= h >> 15; h *= 2246822519u; h ^= h >> 13; h *= 3266489917u; h ^= h >> 16;
+    a[i] *= 1.0f + eps * ((float) (h & 0xffffu) * (2.0f / 65535.0f) - 1.0f);
+}
+
 // rotate head blockIdx.x of row blockIdx.y in place (--kv i8r): prefill q before attention, output after; block 128
 __global__ void kb_wht(float* x, int stride) {
     float* v = x + (size_t) blockIdx.y * stride + blockIdx.x * HD;
@@ -1972,6 +2216,12 @@ int g_rpw = 4;    // decode GEMV rows per warp, upper bound (INK2_RPW: 1, 2, 4, 
 int g_sel_rpw = 2;   // expert (selected) GEMV rows per warp (INK2_SEL_RPW: 1, 2, 4, 8)
 int g_grp_r = 4;   // small-T grouped expert GEMV rows per warp (INK2_GRP_R: 1, 2, 4)
 int g_gemv_min_blocks = 164;   // bf16 GEMV: R halved until the grid has this many blocks (2 per SM; INK2_GEMV_MINB)
+int g_abl = 0;   // INK2_ABL (measurement only, wrong output): bit 1 decode attention kernels, 2 expert products, 4 wo product, 8 unembedding
+bool g_attn_old = false;   // INK2_ATTN_OLD=1: the previous decode attention kernels (also used for --kv f32 / f16)
+int g_attn_gy = 512;       // INK2_ATTN_GY: most blocks per KV head in the global-layer decode attention (a block loops over chunks beyond that)
+float *g_cmp_ref = nullptr, *g_cmp_stat = nullptr;   // INK2_ATTN_CMP=1: run both decode attentions on every call and compare (diagnostic)
+float g_att_noise = 0.0f;                            // INK2_ATTN_NOISE=eps: control experiment, see k_att_noise
+int g_fake_pos = 0;                                  // INK2_FAKE_POS=N (timing only, int8 KV): the generation starts at position N over a zeroed cache
 
 Engine E;
 
@@ -2211,6 +2461,7 @@ void setup_offload() {
 void alloc_state() {
     CK(cudaMemcpyToSymbol(c_kvm, &E.kvm, sizeof(int), 0, cudaMemcpyHostToDevice));
     E.nchunk_full = (E.ctx + CHUNK - 1) / CHUNK;
+    if (const char* r = std::getenv("INK2_NCH_FULL")) E.nchunk_full = std::max(E.nchunk_full, std::atoi(r));   // measurement: decode grid as if ctx were larger
     int host_left = E.kv_host_slots;
     for (int s = 0; s < NCALLS; ++s) {
         const int l = s < NL ? s : LOOP_BEGIN + (s - NL) % NLOOP;
@@ -2231,6 +2482,10 @@ void alloc_state() {
             S.K = dfloats((size_t) S.cap * KVD);
             S.V = dfloats((size_t) S.cap * KVD);
         }
+        if (g_fake_pos > 0 && E.kvm >= 2 && !host) {
+            CK(cudaMemset(S.K, 0, (size_t) S.cap * KVD)); CK(cudaMemset(S.V, 0, (size_t) S.cap * KVD));
+            CK(cudaMemset(S.ksc, 0, (size_t) S.cap * (KVD / KVG) * 2)); CK(cudaMemset(S.vsc, 0, (size_t) S.cap * (KVD / KVG) * 2));
+        }
         S.khist = dfloats(HR * KVD);
         S.vhist = dfloats(HR * KVD);
         S.ahist = dfloats(HR * H);
@@ -2248,7 +2503,8 @@ void alloc_state() {
     E.gg = dfloats(H); E.rl = dfloats(NE); E.wts = dfloats(TOPK); E.ids = (int*) dalloc(TOPK * 4);
     E.gu = dfloats((size_t) TOPK * 2 * FF); E.act = dfloats((size_t) TOPK * FF); E.ey = dfloats((size_t) TOPK * H);
     E.moe = dfloats(H); E.y2 = dfloats(H); E.logits = dfloats(VOCAB_ROWS); E.emb_in = dfloats(H); E.pout = dfloats(OFF_K + 2 * (KVD + NKV * KC)); E.gfg = dfloats(3 * 2 * H);
-    const int nc = std::max(E.nchunk_full, E.nchunk_slide);
+    if (std::getenv("INK2_ATTN_CMP")) { g_cmp_ref = dfloats(QD); g_cmp_stat = dfloats(8); CK(cudaMemset(g_cmp_stat, 0, 32)); }
+    const int nc = std::max(std::max(E.nchunk_full, E.nchunk_slide), (WINDOW + ATT2_SLIDE - 1) / ATT2_SLIDE);
     E.pm = dfloats((size_t) NQ * nc); E.pl = dfloats((size_t) NQ * nc); E.po = dfloats((size_t) NQ * nc * HD);
 }
 
@@ -2339,9 +2595,31 @@ void attention(const Layer& Y, Slot& S, const float* xq, const float* xk, const 
         k_attn_prep<false><<<2 * NQ + NKV, 128>>>(q, Y.q_scale, rs, Y.rel_scale, Y.rel_proj, E.rel, 0, k, v, S.khist,
                                                  S.vhist, Y.k_conv, Y.v_conv, S.K, S.V, S.ksc, S.vsc, S.cap, E.d_pos);
     const int nch = S.full ? E.nchunk_full : E.nchunk_slide;
-    k_attn_partial<<<dim3(NQ, nch), 128>>>(q, S.K, S.V, S.ksc, S.vsc, E.rel, S.cap, S.full ? 0 : WINDOW, E.d_pos, E.pm, E.pl, E.po);
-    k_attn_merge<<<NQ, HD>>>(E.pm, E.pl, E.po, nch, sink, gate, E.att);
-    gemv(Y.wo, E.att, E.attn_out);
+    if (!(g_abl & 1)) {
+        auto run_old = [&] {
+            k_attn_partial<<<dim3(NQ, nch), 128>>>(q, S.K, S.V, S.ksc, S.vsc, E.rel, S.cap, S.full ? 0 : WINDOW, E.d_pos, E.pm, E.pl, E.po);
+            k_attn_merge<<<NQ, HD>>>(E.pm, E.pl, E.po, nch, sink, gate, E.att);
+        };
+        if (E.kvm >= 2 && !g_attn_old) {   // int8 caches: the KV-head-shared split-key kernels (see k_attn_part2)
+            if (g_cmp_stat) { run_old(); CK(cudaMemcpyAsync(g_cmp_ref, E.att, QD * 4, cudaMemcpyDeviceToDevice)); }
+            const int8_t* K8 = static_cast<const int8_t*>(S.K);
+            const int8_t* V8 = static_cast<const int8_t*>(S.V);
+            if (S.full) {
+                const int gy = std::min((E.ctx + ATT2_FULL - 1) / ATT2_FULL, g_attn_gy);
+                k_attn_part2<ATT2_FULL><<<dim3(NKV, gy), 256>>>(q, K8, V8, S.ksc, S.vsc, E.rel, S.cap, 0, E.d_pos, E.nchunk_full, E.pm, E.pl, E.po);
+                k_attn_merge2<<<NQ, 512>>>(E.pm, E.pl, E.po, E.nchunk_full, ATT2_FULL, 0, E.d_pos, sink, gate, E.att);
+            } else {
+                constexpr int NS = (WINDOW + ATT2_SLIDE - 1) / ATT2_SLIDE;
+                k_attn_part2<ATT2_SLIDE><<<dim3(NKV, NS), 256>>>(q, K8, V8, S.ksc, S.vsc, E.rel, S.cap, WINDOW, E.d_pos, NS, E.pm, E.pl, E.po);
+                k_attn_merge2<<<NQ, 512>>>(E.pm, E.pl, E.po, NS, ATT2_SLIDE, WINDOW, E.d_pos, sink, gate, E.att);
+            }
+            if (g_cmp_stat) k_att_cmp<<<1, 256>>>(E.att, g_cmp_ref, g_cmp_stat + (S.full ? 0 : 4));
+        } else {
+            run_old();
+        }
+        if (g_att_noise > 0.0f) k_att_noise<<<QD / 256, 256>>>(E.att, g_att_noise, E.d_pos, g_slot);
+    }
+    if (!(g_abl & 4)) gemv(Y.wo, E.att, E.attn_out);
 }
 
 // offload: make layer l's experts ids[0..n) resident (plan + fetch, device side, graph-capturable)
@@ -2360,7 +2638,9 @@ void moe(const Layer& Y, const float* x, const float* r, float* mhist, const flo
     if (E.rec_mode == 1) k_rec_ids<<<1, TOPK>>>(E.ids, E.rec + (size_t) g_slot * E.ctx * TOPK, E.d_pos);
     if (E.xhost) expert_cache(int(&Y - E.L), E.ids, TOPK);
     const Experts& X = Y.ex;
-    if (X.nvfp4) {
+    if (g_abl & 2) {
+        // measurement only (INK2_ABL=2): expert products skipped
+    } else if (X.nvfp4) {
 #define SEL(R) \
         k_gemv_nvfp4_sel<R><<<dim3(2 * FF / (8 * R), TOPK), 256, (H + 256) * 4>>>(X.tA, X.f13, E.ids, x, 0, E.gu, 2 * FF, H); \
         k_gemv_nvfp4_sel<R, true><<<dim3(H / (8 * R), TOPK), 256, (FF + 256) * 4>>>(X.tB, X.f2, E.ids, E.gu, 2 * FF, E.ey, H, FF);
@@ -2492,8 +2772,10 @@ void forward_device() {
     copy(E.Bbuf + (size_t) nB * H, E.h, H);
     attnres(E.Bbuf, nB + 1, E.final_query, 1, nullptr, E.norm, nullptr, nullptr, E.mn);
     if (g_fring) k_feat_store<<<H / 256, 256>>>(E.mn, g_fring, E.d_pos, 3);
-    gemv(E.unembed, E.mn, E.logits, VOCAB);
-    k_softcap<<<(VOCAB + 255) / 256, 256>>>(E.logits, VOCAB, LOGIT_CAP);
+    if (!(g_abl & 8)) {
+        gemv(E.unembed, E.mn, E.logits, VOCAB);
+        k_softcap<<<(VOCAB + 255) / 256, 256>>>(E.logits, VOCAB, LOGIT_CAP);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2662,6 +2944,7 @@ void conv_b(const float* x, int sx, float* hist, const float* w, const float* dw
     kb_hist_store<<<dim3(C / 256, std::min(HR, T)), 256>>>(x, sx, hist, C, T, pos0);
 }
 
+void prof_lap(int sec);   // INK2_PROF probes, defined before layer_forward_b
 void attention_b(const Layer& Y, Slot& S, const float* xq, int sq, const float* xk, int sk, const float* xv, int sv,
                  int T, int pos0) {
     const int np = Y.proj.n;
@@ -2692,6 +2975,7 @@ void attention_b(const Layer& Y, Slot& S, const float* xq, int sq, const float* 
         sgemm(W + (size_t) Y.off_k * H, Y.n_k, H, xk, sk, P + Y.off_k, np, T);
         sgemm(W + (size_t) Y.off_v * H, Y.n_v, H, xv, sv, P + Y.off_v, np, T);
     }
+    prof_lap(6);
     kb_head_clip<<<dim3(NQ, T), 128>>>(P, np, Y.q_scale, HD, QK_CLIP, Y.full, pos0);
     if (E.kvm == 3) kb_wht<<<dim3(NQ, T), 128>>>(P, np);
     float *k = P + Y.off_k, *v = P + Y.off_v;
@@ -2705,6 +2989,7 @@ void attention_b(const Layer& Y, Slot& S, const float* xq, int sq, const float* 
     kb_kv_store<<<dim3(NKV, T), HD>>>(PF.kc, PF.vc, S.K, S.V, S.ksc, S.vsc, S.cap, pos0);
     kb_head_clip<<<dim3(NQ, T), 128>>>(P + OFF_REL, np, Y.rel_scale, DREL, REL_CLIP, Y.full, pos0);
     kb_rel_logits<<<dim3(NQ, T), 256>>>(P + OFF_REL, np, Y.rel_proj, PF.rel);
+    prof_lap(7);
     if (PF.tc) {
         const size_t nqh = (size_t) T * QD;
         kb_f32_to_f16<<<(unsigned) ((nqh + 255) / 256), 256>>>(P, np, QD, PF.qh, nqh);
@@ -2722,10 +3007,12 @@ void attention_b(const Layer& Y, Slot& S, const float* xq, int sq, const float* 
         kb_attn<<<dim3((T + FQ - 1) / FQ, NQ), 256, FA_SMEM>>>(P, np, S.K, S.V, S.ksc, S.vsc, PF.rel, S.cap, S.full ? 0 : WINDOW, pos0,
                                                              T, PF.att);
     }
+    prof_lap(8);
     if (E.kvm == 3) kb_wht<<<dim3(NQ, T), 128>>>(PF.att, QD);
     kb_mul_sigmoid<<<dim3(QD / 256, T), 256>>>(PF.att, P + OFF_GATE, np);
     if (PF.tc) hgemm(Y.wo, true, 0, H, PF.att, QD, QD, 0, PF.attn_out, H, T);
     else gemm(Y.wo, PF.att, QD, PF.attn_out, H, T);
+    prof_lap(9);
 }
 
 // Offloaded prefill: the expert cache is frozen during a prefill (a chunk touches nearly every expert, an LRU would
@@ -2823,9 +3110,33 @@ void copy_b(float* dst, const float* src, size_t n) { copy(dst, src, n); }
 void add_b(const float* a, const float* b, float* y, size_t n) { kb_add<<<(unsigned) ((n + 255) / 256), 256>>>(a, b, y, n); }
 
 // layer_forward for T tokens: input PF.h, block states PF.B[0..nB) ([S][T][H]), output PF.out; msgs [T][4][H] or null
+// INK2_PROF=1: per-section wall time of the prefill layers (each probe synchronises, so overlap is lost: shares, not totals)
+bool g_prof = false;
+constexpr int PROF_N = 10;
+double g_prof_ms[PROF_N] = {0}, g_prof_last = 0;
+const char* const g_prof_name[PROF_N] = {"attnres/gates before attention", "attention: remainder (should be ~0)",
+                                         "residual + attnres before MoE", "MoE (router + experts + streaming)", "conv + residual after MoE", "other",
+                                         "attention: q/k/v projection GEMMs", "attention: clip, WHT, short convs, KV store, rel logits",
+                                         "attention: the attention kernel", "attention: WHT, gate multiply, output projection"};
+void prof_lap(int sec) {
+    if (!g_prof) return;
+    cudaStreamSynchronize(cudaStreamPerThread);
+    const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (g_prof_last > 0) g_prof_ms[sec] += t - g_prof_last;
+    g_prof_last = t;
+}
+void prof_print() {
+    if (!g_prof) return;
+    double tot = 0;
+    for (double v : g_prof_ms) tot += v;
+    std::fprintf(stderr, "[prof] prefill layer sections (total %.0f ms):\n", tot);
+    for (int i = 0; i < PROF_N; ++i) std::fprintf(stderr, "[prof]   %-56s %8.0f ms  %5.1f %%\n", g_prof_name[i], g_prof_ms[i], 100.0 * g_prof_ms[i] / std::max(tot, 1.0));
+}
+
 void layer_forward_b(int l, Slot& S, int nB, const float* msgs, int T, int pos0) {
     const Layer& Y = E.L[l];
     const size_t ES = (size_t) T * H;
+    prof_lap(5);
     float* stack_h = PF.B + nB * ES;
     copy_b(stack_h, PF.h, ES);
     const float *xq, *xk, *xv;
@@ -2853,7 +3164,9 @@ void layer_forward_b(int l, Slot& S, int nB, const float* msgs, int T, int pos0)
         message_gate_b(Y.gates[2], PF.a, H, msgs + 2 * H, 4 * H, Y.attn_norm, PF.xv, T);
         xq = PF.xq; xk = PF.xk; xv = PF.xv;
     }
+    prof_lap(0);
     attention_b(Y, S, xq, sq, xk, sk, xv, sv, T, pos0);
+    prof_lap(1);
     conv_b(PF.attn_out, H, S.ahist, Y.attn_conv, nullptr, PF.att2, H, H, T, pos0);
     int ns;
     const float* r;
@@ -2873,10 +3186,13 @@ void layer_forward_b(int l, Slot& S, int nB, const float* msgs, int T, int pos0)
         attnres(PF.B, ns, Y.mlp_query, 1, PF.m, nullptr, nullptr, nullptr, nullptr, T);
         message_gate_b(Y.gates[3], PF.m, H, msgs + 3 * H, 4 * H, Y.mlp_norm, PF.mn, T);
     }
+    prof_lap(2);
     moe_b(Y, PF.mn, PF.moe, T, pos0);
+    prof_lap(3);
     conv_b(PF.moe, H, S.mhist, Y.mlp_conv, nullptr, PF.y2, H, H, T, pos0);
     add_b(r, PF.y2, PF.out, ES);
     if (l % BLOCK == 0) copy_b(stack_h, PF.h, ES);
+    prof_lap(4);
 }
 
 // tokens ids[pos0 .. pos0 + T) -> logits of the last one in E.logits (all of them into `all` [T][VOCAB] if non-null)
@@ -3501,6 +3817,12 @@ constexpr int EOS_ID = 200006;   // <|content_model_end_sampling|> (generation_c
 }  // namespace
 
 int main(int argc, char** argv) {
+    g_prof = std::getenv("INK2_PROF") != nullptr;
+    if (const char* r = std::getenv("INK2_ABL")) g_abl = std::atoi(r);
+    g_attn_old = std::getenv("INK2_ATTN_OLD") != nullptr;
+    if (const char* r = std::getenv("INK2_ATTN_NOISE")) g_att_noise = (float) std::atof(r);
+    if (const char* r = std::getenv("INK2_ATTN_GY")) g_attn_gy = std::max(1, std::atoi(r));
+    if (const char* r = std::getenv("INK2_FAKE_POS")) g_fake_pos = std::max(0, std::atoi(r));
     if (const char* r = std::getenv("INK2_RPW")) g_rpw = std::atoi(r);
     if (const char* r = std::getenv("INK2_SEL_RPW")) g_sel_rpw = std::atoi(r);
     if (const char* r = std::getenv("INK2_GEMV_MINB")) g_gemv_min_blocks = std::atoi(r);
@@ -3861,8 +4183,13 @@ int main(int argc, char** argv) {
     if (fg) std::fclose(fg);
     unsigned long long fb1 = 0, fb2 = 0;
     if (E.xhost) CK(cudaMemcpy(&fb1, E.fbytes, 8, cudaMemcpyDeviceToHost));
+    prof_print();
     std::printf("gen:");
     int pos = (int) ids.size();
+    if (g_fake_pos > 0) {
+        if (g_fake_pos + n_gen >= E.ctx) { std::fprintf(stderr, "INK2_FAKE_POS + n exceeds --ctx\n"); return 2; }
+        pos = g_fake_pos;   // timing only: positions between the prompt and N are zero rows
+    }
     for (int k = 0; k < n_gen; ++k) {
         const int next = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
         std::printf(" %d", next);
@@ -3884,6 +4211,13 @@ int main(int argc, char** argv) {
         FILE* f = std::fopen(rec_path.c_str(), "wb");
         std::fwrite(r.data(), 4, rec_n, f);
         std::fclose(f);
+    }
+    if (g_cmp_stat) {
+        float s[8];
+        CK(cudaMemcpy(s, g_cmp_stat, 32, cudaMemcpyDeviceToHost));
+        std::printf("\nattn-cmp (new vs previous decode attention, same inputs, every call of the run):\n");
+        std::printf("  global layers : max |diff| %.3e, max |ref| %.3e, mean relative difference %.3e\n", s[0], s[1], s[2] / std::max(s[3], 1e-30f));
+        std::printf("  sliding layers: max |diff| %.3e, max |ref| %.3e, mean relative difference %.3e\n", s[4], s[5], s[6] / std::max(s[7], 1e-30f));
     }
     std::printf("\nprompt %zu tokens %.0f ms (%.1f tok/s), decode %d tokens %.0f ms (%.1f tok/s)\n", ids.size(), t1 - t0,
                 1000.0 * ids.size() / (t1 - t0), n_gen, t2 - t1, n_gen > 0 ? 1000.0 * n_gen / (t2 - t1) : 0.0);
