@@ -1729,7 +1729,10 @@ struct CacheArgs {
     int* nfetch;
     unsigned long long* fbytes;
 };
-constexpr int FETCH_MAX = 64, FETCH_BLOCKS = 96;
+#ifndef INK2_FETCH_MAX
+#define INK2_FETCH_MAX 64   // experts one fetch step can load; 8 per token is enough for plain decode (--spec verifies 8 tokens: 64)
+#endif
+constexpr int FETCH_MAX = INK2_FETCH_MAX, FETCH_BLOCKS = 96;
 __global__ void k_cache_plan(int l, const int* __restrict__ ids, int n, CacheArgs c) {
     __shared__ int miss[FETCH_MAX], nm;
     __shared__ unsigned clk;
@@ -1856,6 +1859,23 @@ void* dalloc(size_t bytes) {
     return d;
 }
 float* dfloats(size_t n) { return (float*) dalloc(n * 4); }
+// pinned host memory mapped into the GPU's address space (zero-copy): the kernels read and write it over PCIe.  Used for
+// the KV cells of the first --kv-host-slots global slots, so a 1M context fits next to the dense weights in 24 GB.
+size_t g_host_pinned = 0;
+void* halloc(size_t bytes) {
+    void* h = nullptr;
+    const cudaError_t he = cudaHostAlloc(&h, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (he != cudaSuccess) {
+        std::fprintf(stderr, "pinned host allocation of %.2f GiB failed (%s) with %.2f GiB pinned already\n", bytes / 1073741824.0,
+                     cudaGetErrorString(he), g_host_pinned / 1073741824.0);
+        std::exit(1);
+    }
+    std::memset(h, 0, bytes);
+    void* d = nullptr;
+    CK(cudaHostGetDevicePointer(&d, h, 0));
+    g_host_pinned += bytes;
+    return d;
+}
 void* upload(const void* p, size_t bytes) {
     void* d = dalloc(bytes);
     CK(cudaMemcpy(d, p, bytes, cudaMemcpyHostToDevice));
@@ -1921,6 +1941,7 @@ struct Engine {
     cudaGraphExec_t exec = nullptr;
     int* rec = nullptr;   // routing record / forcing [NCALLS][ctx][TOPK] (verification only)
     int rec_mode = 0;     // 1 record (one-token path), 2 force (prefill)
+    int kv_host_slots = 0;   // --kv-host-slots N: the KV cells of the first N global slots live in pinned host memory
     int kvm = 1;          // --kv f32 (0) | f16 (1, default) | i8 (2: int8 cells + fp16 scale per 64, Strata's kv_q8
                           // layout) | i8r (3: i8 + Walsh-Hadamard rotation)
     // experts: every expert in xhost layout order (NVFP4 layers 0-19 then MXFP8 layers 20-23, NE per layer, one slot
@@ -2116,17 +2137,39 @@ void load() {
 void setup_offload() {
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
-    const size_t keep = ((size_t) E.reserve_mib << 20) + (384ull << 20);
+    const char* mg = std::getenv("INK2_MARGIN_MIB");   // decode graph, cuBLAS workspaces: default 384 MiB
+    const size_t keep = ((size_t) E.reserve_mib << 20) + ((size_t) (mg ? std::atoi(mg) : 384) << 20);
     const size_t budget = fr > keep ? fr - keep : 0;
     E.nslot_mx = (int) std::min<size_t>((size_t) (budget * 0.2) / MX_BYTES, (size_t) (NL - MXFP8_FIRST) * NE);
+    if (E.nslot_mx < FETCH_MAX && budget >= (size_t) FETCH_MAX * (MX_BYTES + NV_BYTES)) E.nslot_mx = FETCH_MAX;   // tight budgets: the minimum first
     E.nslot_nv = (int) std::min<size_t>((budget - (size_t) E.nslot_mx * MX_BYTES) / NV_BYTES, (size_t) MXFP8_FIRST * NE);
     if (E.nslot_nv < FETCH_MAX || E.nslot_mx < FETCH_MAX) {
         std::fprintf(stderr, "offload: %.2f GiB free, reserve %d MiB: room for %d + %d expert slots (need >= %d each)\n",
                      fr / 1073741824.0, E.reserve_mib, E.nslot_nv, E.nslot_mx, FETCH_MAX);
         std::exit(1);
     }
-    E.pool_nv = (uint8_t*) dalloc((size_t) E.nslot_nv * NV_BYTES);
-    E.pool_mx = (uint8_t*) dalloc((size_t) E.nslot_mx * MX_BYTES);
+    // the DXGI budget can overstate what is physically free (other processes' video memory is paged out only when asked
+    // to): back off 8 % at a time until both pools fit
+    for (;;) {
+        void* a = nullptr;
+        void* b = nullptr;
+        if (cudaMalloc(&a, (size_t) E.nslot_nv * NV_BYTES) == cudaSuccess && cudaMalloc(&b, (size_t) E.nslot_mx * MX_BYTES) == cudaSuccess) {
+            CK(cudaMemset(a, 0, (size_t) E.nslot_nv * NV_BYTES));
+            CK(cudaMemset(b, 0, (size_t) E.nslot_mx * MX_BYTES));
+            g_vram += (size_t) E.nslot_nv * NV_BYTES + (size_t) E.nslot_mx * MX_BYTES;
+            E.pool_nv = (uint8_t*) a;
+            E.pool_mx = (uint8_t*) b;
+            break;
+        }
+        (void) cudaGetLastError();
+        if (a) cudaFree(a);
+        if (b) cudaFree(b);
+        const int nn = (int) (E.nslot_nv * 0.92), nm = (int) (E.nslot_mx * 0.92);
+        if (nn < FETCH_MAX || nm < FETCH_MAX) { std::fprintf(stderr, "offload: no room for %d + %d expert slots (physical VRAM)\n", E.nslot_nv, E.nslot_mx); std::exit(1); }
+        std::fprintf(stderr, "offload: %d + %d expert slots did not fit physically, retrying with %d + %d\n", E.nslot_nv, E.nslot_mx, nn, nm);
+        E.nslot_nv = nn;
+        E.nslot_mx = nm;
+    }
     std::vector<int> slot_of((size_t) NL * NE, -1), own_nv(E.nslot_nv, -1), own_mx(E.nslot_mx, -1);
     std::vector<int> order;
     for (int l = LOOP_BEGIN; l < LOOP_END; ++l) order.push_back(l);
@@ -2168,18 +2211,22 @@ void setup_offload() {
 void alloc_state() {
     CK(cudaMemcpyToSymbol(c_kvm, &E.kvm, sizeof(int), 0, cudaMemcpyHostToDevice));
     E.nchunk_full = (E.ctx + CHUNK - 1) / CHUNK;
+    int host_left = E.kv_host_slots;
     for (int s = 0; s < NCALLS; ++s) {
         const int l = s < NL ? s : LOOP_BEGIN + (s - NL) % NLOOP;
         Slot& S = E.S[s];
         S.full = full_layer(l);
         S.cap = S.full ? E.ctx : WINDOW + PF_RING_EXTRA;
+        const bool host = S.full && host_left > 0 && E.kvm >= 1;
+        if (host) --host_left;
+        auto kalloc = [&](size_t bytes) { return host ? halloc(bytes) : dalloc(bytes); };
         if (E.kvm) {
-            S.K = dalloc((size_t) S.cap * KVD * (E.kvm == 1 ? 2 : 1));
-            S.V = dalloc((size_t) S.cap * KVD * (E.kvm == 1 ? 2 : 1));
+            S.K = kalloc((size_t) S.cap * KVD * (E.kvm == 1 ? 2 : 1));
+            S.V = kalloc((size_t) S.cap * KVD * (E.kvm == 1 ? 2 : 1));
         }
         if (E.kvm >= 2) {
-            S.ksc = (__half*) dalloc((size_t) S.cap * (KVD / KVG) * 2);
-            S.vsc = (__half*) dalloc((size_t) S.cap * (KVD / KVG) * 2);
+            S.ksc = (__half*) kalloc((size_t) S.cap * (KVD / KVG) * 2);
+            S.vsc = (__half*) kalloc((size_t) S.cap * (KVD / KVG) * 2);
         } else if (!E.kvm) {
             S.K = dfloats((size_t) S.cap * KVD);
             S.V = dfloats((size_t) S.cap * KVD);
@@ -3485,6 +3532,7 @@ int main(int argc, char** argv) {
         else if (a == "--chunk") PF.TP = std::atoi(v);
         else if (a == "--tc") PF.tc = std::atoi(v) != 0;
         else if (a == "--vram-reserve-mib") E.reserve_mib = std::atoi(v);
+        else if (a == "--kv-host-slots") E.kv_host_slots = std::atoi(v);
         else if (a == "--spec") spec = std::atoi(v) != 0;
         else if (a == "--kv") {   // Strata's names too (strata_control/tuning.py: fp16, int8)
             const std::string k = v;
