@@ -2132,11 +2132,13 @@ struct Ckpt {
 
 size_t g_vram = 0;
 
+std::vector<std::pair<void*, size_t>> g_big_allocs;   // device allocations >= 32 MiB (INK2_SERVE_STATS audit)
 void* dalloc(size_t bytes) {
     void* d = nullptr;
     CK(cudaMalloc(&d, bytes));
     CK(cudaMemset(d, 0, bytes));
     g_vram += bytes;
+    if (bytes >= (32u << 20)) g_big_allocs.emplace_back(d, bytes);
     return d;
 }
 float* dfloats(size_t n) { return (float*) dalloc(n * 4); }
@@ -2263,18 +2265,29 @@ int g_fake_pos = 0;                                  // INK2_FAKE_POS=N (timing 
 bool g_gemm_f16out = true;                           // INK2_GEMM_F32OUT=1: the prefill's --tc 1 projection GEMMs write fp32 (slow GemmEx path) instead of fp16
 bool g_relfa = true;                                  // INK2_RELFA=0: the prefill attention is kb_attn_tc again (int8 KV: relpos_fa by default)
 float* g_relfa_stat = nullptr;                       // INK2_RELFA_CMP=1: run both prefill attentions on every call and compare (diagnostic)
+bool g_unembed_guard = true;                         // INK2_UNEMBED_GUARD=0: no self-check of the unembedding product (see unembed_guard)
+double g_unembed_slow_ms = 8.0;                      // INK2_UNEMBED_SLOW_MS: the product counts as slow above this (VRAM-resident: ~1-2 ms)
+bool g_unembed_host = false;                         // INK2_UNEMBED_HOST: the matrix was put into pinned host memory on purpose (never cudaFree it)
+int g_audit_every = 0;                               // INK2_SERVE_AUDIT_EVERY=N: also audit after every N-th request
+bool g_serve_stats = false;                           // INK2_SERVE_STATS=1: per-request statistics on stderr in --serve
 float* g_h16_stat = nullptr;                         // INK2_H16_CHECK=1: largest fp16 product and count of overflow-range values (see kb_h16_to_f32)
 
 Engine E;
 
-DMat dmat(const std::string& name) {
+DMat dmat(const std::string& name, bool host = false) {   // host: pinned mapped host memory (INK2_UNEMBED_HOST measurement)
     const StTensor& t = E.ck->t(name);
     DMat m;
     m.n = (int) t.shape[0];
     m.k = 1;
     for (size_t i = 1; i < t.shape.size(); ++i) m.k *= (int) t.shape[i];
     auto b = E.ck->bytes(name);
-    m.d = (const uint16_t*) upload(b.data(), b.size());
+    if (host) {
+        void* d = halloc(b.size());
+        CK(cudaMemcpy(d, b.data(), b.size(), cudaMemcpyHostToDevice));
+        m.d = (const uint16_t*) d;
+    } else {
+        m.d = (const uint16_t*) upload(b.data(), b.size());
+    }
     return m;
 }
 const float* fvec(const std::string& name) { return dvec(E.ck->f32(name)); }
@@ -2307,7 +2320,8 @@ void load() {
         E.embed.resize(b.size() / 2);
         std::memcpy(E.embed.data(), b.data(), b.size());
     }
-    E.unembed = dmat(p + "unembed.weight");
+    g_unembed_host = std::getenv("INK2_UNEMBED_HOST") != nullptr;
+    E.unembed = dmat(p + "unembed.weight", g_unembed_host);
     {
         const vec q = ck.f32(p + "middle_cycle_cross_pass_queries"), kv = ck.f32(p + "middle_cycle_cross_pass_kv_queries");
         vec mq((size_t) NLOOP * 4 * H);
@@ -2451,6 +2465,8 @@ void setup_offload() {
             g_vram += (size_t) E.nslot_nv * NV_BYTES + (size_t) E.nslot_mx * MX_BYTES;
             E.pool_nv = (uint8_t*) a;
             E.pool_mx = (uint8_t*) b;
+            g_big_allocs.emplace_back(a, (size_t) E.nslot_nv * NV_BYTES);   // for the INK2_SERVE_STATS audit
+            g_big_allocs.emplace_back(b, (size_t) E.nslot_mx * MX_BYTES);
             break;
         }
         (void) cudaGetLastError();
@@ -3910,10 +3926,148 @@ constexpr int EOS_ID = 200006;   // <|content_model_end_sampling|> (generation_c
 
 }  // namespace
 
+// INK2_SERVE_STATS=1: read speed of every big device allocation (windows of up to 256 MiB at the start, middle and end).  An
+// allocation that Windows (WDDM) has placed in system memory instead of VRAM reads at PCIe speed (about 25 GB/s) instead of ~900 GB/s.
+__global__ void k_audit_read(const float4* __restrict__ p, size_t n, float* out) {
+    float acc = 0.0f;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        const float4 v = p[i];
+        acc += v.x + v.y + v.z + v.w;
+    }
+    if (acc == 1234.5f) out[blockIdx.x] = acc;
+}
+void audit_allocs(const char* when) {
+    float* scratch = nullptr;
+    CK(cudaMalloc(&scratch, 4096 * 4));
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    struct Row { std::string label; size_t mib; double gbs[3]; int nw; };
+    std::vector<Row> rows;
+    auto label = [&](void* ptr) -> std::string {
+        for (int sl = 0; sl < NCALLS; ++sl) {
+            const Slot& S = E.S[sl];
+            if (!S.full) continue;
+            if (ptr == S.K) return "KV slot " + std::to_string(sl) + " K";
+            if (ptr == S.V) return "KV slot " + std::to_string(sl) + " V";
+            if ((void*) S.ksc == ptr) return "KV slot " + std::to_string(sl) + " K scales";
+            if ((void*) S.vsc == ptr) return "KV slot " + std::to_string(sl) + " V scales";
+        }
+        if (ptr == (void*) E.unembed.d) return "unembedding";
+        if (ptr == (void*) E.pool_nv) return "expert pool NVFP4";
+        if (ptr == (void*) E.pool_mx) return "expert pool MXFP8";
+        return "other";
+    };
+    size_t total = 0;
+    for (const auto& a : g_big_allocs) {
+        Row r{label(a.first), a.second >> 20, {0, 0, 0}, 0};
+        const size_t win = std::min<size_t>(a.second, 256ull << 20) & ~(size_t) 15;
+        size_t offs[3] = {0, ((a.second - win) / 2) & ~(size_t) 15, (a.second - win) & ~(size_t) 15};
+        for (int w = 0; w < 3; ++w) {
+            if (w > 0 && offs[w] == offs[w - 1]) continue;
+            const float4* base = reinterpret_cast<const float4*>(static_cast<const char*>(a.first) + offs[w]);
+            float best = 1e30f;
+            for (int rep = 0; rep < 3; ++rep) {
+                CK(cudaEventRecord(e0));
+                k_audit_read<<<4096, 256>>>(base, win / 16, scratch);
+                CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+                float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+                best = std::min(best, ms);
+            }
+            r.gbs[r.nw++] = win / 1e6 / best;
+        }
+        total += a.second;
+        rows.push_back(r);
+    }
+    double slowest = 1e30; std::string slow_label; size_t n_slow = 0;
+    for (const auto& r : rows) {
+        double m = 1e30; for (int w = 0; w < r.nw; ++w) m = std::min(m, r.gbs[w]);
+        if (m < slowest) { slowest = m; slow_label = r.label + " (" + std::to_string(r.mib) + " MiB)"; }
+        if (m < 400.0) {
+            ++n_slow;
+            std::fprintf(stderr, "[audit %s] SLOW %s, %zu MiB: %.0f / %.0f / %.0f GB/s (start / middle / end)\n", when, r.label.c_str(), r.mib, r.gbs[0], r.nw > 1 ? r.gbs[1] : 0.0, r.nw > 2 ? r.gbs[2] : 0.0);
+        }
+    }
+    std::fprintf(stderr, "[audit %s] %zu allocations of 32 MiB or more, %.2f GiB; %zu below 400 GB/s; slowest: %s at %.0f GB/s; KV slots (K, GB/s):", when, rows.size(),
+                 total / 1073741824.0, n_slow, slow_label.c_str(), slowest);
+    for (const auto& r : rows) if (r.label.rfind("KV slot", 0) == 0 && r.label.back() == 'K') std::fprintf(stderr, " %s %.0f", r.label.c_str() + 8, r.gbs[0]);
+    std::fprintf(stderr, "\n");
+    {   // the decode unembedding product as the decode graph runs it (into a scratch buffer): VRAM-resident it takes ~1.7 ms
+        float* lo = nullptr;
+        CK(cudaMalloc(&lo, (size_t) VOCAB_ROWS * 4));
+        float best = 1e30f;
+        for (int rep = 0; rep < 3; ++rep) {
+            CK(cudaEventRecord(e0));
+            gemv(E.unembed, E.mn, lo, VOCAB);
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+            best = std::min(best, ms);
+        }
+        const double gb = (double) VOCAB * H * 2 / 1e9;
+        std::fprintf(stderr, "[audit %s] decode unembedding product: %.2f ms (%.0f GB/s over %.2f GB)\n", when, best, gb / (best / 1e3), gb);
+        CK(cudaFree(lo));
+    }
+    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1)); CK(cudaFree(scratch));
+}
+
+// Unembedding guard (INK2_UNEMBED_GUARD=0 disables).  The unembedding matrix (0.92 GB, read by every decoded token) is the engine's least recently
+// used big buffer during a prefill.  On a card that is full (23.8 of 24 GiB at 256K) a growing neighbour process (display compositor, browser) makes
+// Windows move such a buffer to system memory; every token then reads it at PCIe speed (~30 ms instead of ~1.7 ms) for the rest of the process
+// (measured: results/slow_state).  After a prefill the product is timed; when it is slow the matrix is copied into a new VRAM allocation and, if
+// that one is fast, the old buffer is released and the captured decode graph (which holds the pointer) is rebuilt.  Not used with --spec (its graphs).
+float* g_guard_scratch = nullptr;
+float time_unembed_product() {
+    if (!g_guard_scratch) CK(cudaMalloc(&g_guard_scratch, (size_t) VOCAB_ROWS * 4));
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    float best = 1e30f;
+    for (int rep = 0; rep < 2; ++rep) {
+        CK(cudaEventRecord(e0));
+        gemv(E.unembed, E.mn, g_guard_scratch, VOCAB);
+        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+        float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+        best = std::min(best, ms);
+    }
+    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    return best;
+}
+void unembed_guard(bool spec, const char* when) {
+    if (!g_unembed_guard || spec || !E.unembed.d) return;
+    const float t = time_unembed_product();
+    if (g_serve_stats) std::fprintf(stderr, "[guard %s] unembedding product %.2f ms\n", when, t);
+    if (t <= g_unembed_slow_ms) return;
+    std::fprintf(stderr, "[guard %s] the unembedding product takes %.1f ms (VRAM-resident: about 2 ms): the matrix is probably in system memory "
+                         "(Windows moved it out of a full card); copying it into a new VRAM allocation\n", when, t);
+    const size_t bytes = (size_t) E.unembed.n * E.unembed.k * 2;
+    void* nd = nullptr;
+    if (cudaMalloc(&nd, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "[guard %s] no room for a new copy (%.0f MiB): keeping the matrix where it is\n", when, bytes / 1048576.0);
+        return;
+    }
+    CK(cudaMemcpy(nd, E.unembed.d, bytes, cudaMemcpyDeviceToDevice));
+    const DMat old = E.unembed;
+    E.unembed.d = (const uint16_t*) nd;
+    const float t2 = time_unembed_product();
+    if (t2 < 0.5f * t && t2 <= (float) g_unembed_slow_ms) {
+        for (auto& a : g_big_allocs) if (a.first == (void*) old.d) a.first = nd;   // keep the INK2_SERVE_STATS audit pointing at the live buffer
+        if (!g_unembed_host) CK(cudaFree((void*) old.d));
+        if (E.exec) { CK(cudaGraphExecDestroy(E.exec)); E.exec = nullptr; }   // rebuilt by the next step()
+        std::fprintf(stderr, "[guard %s] moved back to VRAM: the product now takes %.2f ms\n", when, t2);
+    } else {
+        E.unembed = old;
+        CK(cudaFree(nd));
+        std::fprintf(stderr, "[guard %s] a new copy is not faster (%.1f ms): keeping the old matrix\n", when, t2);
+    }
+}
+
 int main(int argc, char** argv) {
     g_prof = std::getenv("INK2_PROF") != nullptr;
     if (const char* r = std::getenv("INK2_ABL")) g_abl = std::atoi(r);
     g_attn_old = std::getenv("INK2_ATTN_OLD") != nullptr;
+    g_serve_stats = std::getenv("INK2_SERVE_STATS") != nullptr;
+    if (const char* r = std::getenv("INK2_SERVE_AUDIT_EVERY")) g_audit_every = std::atoi(r);
+    if (const char* r = std::getenv("INK2_UNEMBED_GUARD")) g_unembed_guard = std::atoi(r) != 0;
+    if (const char* r = std::getenv("INK2_UNEMBED_SLOW_MS")) g_unembed_slow_ms = std::atof(r);
     g_gemm_f16out = std::getenv("INK2_GEMM_F32OUT") == nullptr;
     if (const char* r = std::getenv("INK2_RELFA")) g_relfa = std::atoi(r) != 0;
     if (const char* r = std::getenv("INK2_ATTN_NOISE")) g_att_noise = (float) std::atof(r);
@@ -4124,8 +4278,10 @@ int main(int argc, char** argv) {
             cv.notify_one();
         });
         reader.detach();
+        if (g_serve_stats) audit_allocs("before READY");
         std::printf("READY %d stop\n", E.ctx);
         std::fflush(stdout);
+        int serve_req = 0;
         std::vector<int> hist;   // tokens whose KV / conv state is in the slots; last_logits follow hist.back()
         vec last_logits;
         Sampler smp;
@@ -4174,7 +4330,7 @@ int main(int argc, char** argv) {
             const bool reuse = !hist.empty() && pr.size() >= hist.size() && std::equal(hist.begin(), hist.end(), pr.begin());
             size_t start = reuse ? hist.size() : 0;
             if (spec && start == pr.size()) start = pr.size() - 1;   // re-fed: the drafter needs its features
-            const double t0 = now_ms();
+            double t0 = now_ms();
             if (start == pr.size()) {
                 logits = last_logits;
             } else {
@@ -4191,6 +4347,14 @@ int main(int argc, char** argv) {
                 }
                 CK(cudaMemcpy(logits.data(), E.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
             }
+            {   // after the prefill (the buffer Windows moves out of a full card is the unembedding): time its product, repair if slow
+                const double tg = now_ms();
+                unembed_guard(spec, "serve");
+                t0 += now_ms() - tg;   // not part of the reported prefill time
+            }
+            unsigned long long sfb_a = 0;
+            const size_t spf_a = PF.fbytes;
+            if (g_serve_stats && E.xhost) CK(cudaMemcpy(&sfb_a, E.fbytes, 8, cudaMemcpyDeviceToHost));
             const double t1 = now_ms();
             std::vector<int> gen;
             const char* finish = "length";
@@ -4220,6 +4384,21 @@ int main(int argc, char** argv) {
                 if (k + 1 < max_new) step(next, pos++, true);
             }
             const double t2 = now_ms();
+            if (g_serve_stats) {   // INK2_SERVE_STATS=1: one stderr line per request (counters read outside the timed parts)
+                unsigned long long sfb_b = 0;
+                if (E.xhost) CK(cudaMemcpy(&sfb_b, E.fbytes, 8, cudaMemcpyDeviceToHost));
+                size_t fr = 0, tot = 0;
+                CK(cudaMemGetInfo(&fr, &tot));
+                std::fprintf(stderr, "[serve] t=%.0f prompt=%zu new=%zu prefill_ms=%.0f decode_ms=%.0f gen=%zu decode_fetch_MB=%.1f (%.2f MB/token) prefill_streamed_MB=%.1f free_vram_MiB=%zu\n",
+                             t2, pr.size(), pr.size() - start, t1 - t0, t2 - t1, gen.size(), (sfb_b - sfb_a) / 1e6,
+                             gen.size() ? (sfb_b - sfb_a) / 1e6 / (double) gen.size() : 0.0, (PF.fbytes - spf_a) / 1e6, fr >> 20);
+                if (serve_req < 3 || (g_audit_every > 0 && serve_req % g_audit_every == 0)) {
+                    char wb[48];
+                    std::snprintf(wb, sizeof wb, "after request %d", serve_req);
+                    audit_allocs(wb);
+                }
+            }
+            ++serve_req;
             hist = pr;
             if (!gen.empty()) hist.insert(hist.end(), gen.begin(), gen.end() - 1);   // the last token was never fed
             last_logits = logits;
@@ -4259,7 +4438,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     FILE* fg = dump_logits.empty() ? nullptr : std::fopen(dump_logits.c_str(), "wb");
-    const double t0 = now_ms();
+    double t0 = now_ms();
     if (PF.TP > 0) {   // chunked prefill
         std::vector<float> all(fg ? (size_t) PF.TP * VOCAB : 0);
         for (size_t p0 = 0; p0 < ids.size(); p0 += PF.TP) {
@@ -4275,6 +4454,11 @@ int main(int argc, char** argv) {
         }
     }
     CK(cudaDeviceSynchronize());
+    {
+        const double tg = now_ms();
+        unembed_guard(spec, "standalone");
+        t0 += now_ms() - tg;
+    }
     const double t1 = now_ms();
     if (fg) std::fclose(fg);
     unsigned long long fb1 = 0, fb2 = 0;
