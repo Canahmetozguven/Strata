@@ -60,6 +60,8 @@
 #include <string>
 #include <vector>
 
+#include "ink2_relpos_fa.h"   // fused relative-bias flash attention for the int8-KV prefill (HIP / gfx11 only)
+
 namespace {
 
 using vec = std::vector<float>;
@@ -1165,6 +1167,27 @@ __global__ void kb_rel_logits(const float* rs, int sr, const float* proj, float*
         o[d] = a;
     }
 }
+// rel_proj [DREL][EXTENT] -> [EXTENT][DREL]
+__global__ void kb_relproj_t(const float* __restrict__ src, float* __restrict__ dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < EXTENT * DREL) dst[i] = src[(i % DREL) * EXTENT + i / DREL];
+}
+// INK2_RELFA_CMP=1 (diagnostic): stat[off + 0..3] = max |a - ref|, max |ref|, sum |a - ref|, sum |ref|; stat[8 + off / 4] counts
+// values of a that are not finite.  block = 256
+__global__ void k_cmp_n(const float* __restrict__ a, const float* __restrict__ ref, size_t n, float* stat, int off) {
+    float md = 0.0f, mr = 0.0f, sd = 0.0f, sr = 0.0f, nf = 0.0f;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        const float x = a[i], d = fabsf(x - ref[i]), r = fabsf(ref[i]);
+        if (!(fabsf(x) < 1e30f)) { nf += 1.0f; continue; }
+        md = fmaxf(md, d); mr = fmaxf(mr, r); sd += d; sr += r;
+    }
+    md = block_max(md); mr = block_max(mr); sd = block_sum(sd); sr = block_sum(sr); nf = block_sum(nf);
+    if (!threadIdx.x) {
+        atomicMax(reinterpret_cast<unsigned*>(stat + off), __float_as_uint(md));
+        atomicMax(reinterpret_cast<unsigned*>(stat + off + 1), __float_as_uint(mr));
+        atomicAdd(stat + off + 2, sd); atomicAdd(stat + off + 3, sr); atomicAdd(stat + 8 + off / 4, nf);
+    }
+}
 
 // Tiled causal attention, fp32: block = (64 queries, one q head), 256 threads; key tiles of 64 from the cache (ring
 // index j % cap).  Online softmax started from the sink (m = sink, l = 1, o = 0: its value is zero).
@@ -2165,6 +2188,7 @@ struct Layer {
     // one launch when the query, key and value inputs are the same vector, three otherwise
     DMat proj, wo, router;
     int off_k = 0, off_v = 0, n_k = 0, n_v = 0;
+    const float *rel_projT = nullptr;   // rel_proj transposed [EXTENT][DREL] (relpos_fa)
     const float *q_scale, *rel_scale, *rel_proj, *k_conv = nullptr, *v_conv = nullptr, *k_static = nullptr,
                 *v_static = nullptr, *attn_conv, *mlp_conv, *attn_norm = nullptr, *q_norm = nullptr,
                 *k_norm = nullptr, *v_norm = nullptr, *mlp_norm, *attn_query = nullptr, *mlp_query, *router_bias;
@@ -2237,6 +2261,8 @@ float *g_cmp_ref = nullptr, *g_cmp_stat = nullptr;   // INK2_ATTN_CMP=1: run bot
 float g_att_noise = 0.0f;                            // INK2_ATTN_NOISE=eps: control experiment, see k_att_noise
 int g_fake_pos = 0;                                  // INK2_FAKE_POS=N (timing only, int8 KV): the generation starts at position N over a zeroed cache
 bool g_gemm_f16out = true;                           // INK2_GEMM_F32OUT=1: the prefill's --tc 1 projection GEMMs write fp32 (slow GemmEx path) instead of fp16
+bool g_relfa = true;                                  // INK2_RELFA=0: the prefill attention is kb_attn_tc again (int8 KV: relpos_fa by default)
+float* g_relfa_stat = nullptr;                       // INK2_RELFA_CMP=1: run both prefill attentions on every call and compare (diagnostic)
 float* g_h16_stat = nullptr;                         // INK2_H16_CHECK=1: largest fp16 product and count of overflow-range values (see kb_h16_to_f32)
 
 Engine E;
@@ -2804,6 +2830,7 @@ struct Prefill {
     bool tc = false;   // --tc 1: fp16 tensor-core products (NVFP4 experts, attention proj / wo)
     cublasHandle_t cb = nullptr, cbh = nullptr;   // fp32 (pedantic) / fp16 tensor-op handles
     half *wh = nullptr, *xh = nullptr, *qh = nullptr, *yh = nullptr;   // fp16 weight / activation / query / GEMM-output scratch
+    float* att_ref = nullptr;   // INK2_RELFA_CMP: kb_attn_tc's output kept for the comparison
     float* wf = nullptr;   // fp32 copy of one dense matrix (or a slice of the unembedding)
     size_t wf_cap = 0;
     float *x0, *h, *out, *B, *preB, *pre_h, *prev, *msgs, *a, *xq, *xk, *xv, *P, *kc, *vc, *rel, *att, *attn_out, *att2,
@@ -2886,6 +2913,19 @@ void alloc_prefill() {
         PF.qh = (half*) dalloc(((T + 63) / 64 * 64) * QD * 2);
         if (g_gemm_f16out) PF.yh = (half*) dalloc(T * (size_t) std::max(PF.np_max, H) * 2);
         if (g_gemm_f16out && std::getenv("INK2_H16_CHECK")) { g_h16_stat = dfloats(2); CK(cudaMemset(g_h16_stat, 0, 8)); }
+#ifdef STRATA_USE_HIP
+        if (g_relfa && E.kvm >= 2) {   // rel_proj transposed per layer (64 KB each) for the fused attention
+            for (int l = 0; l < NL; ++l) {
+                float* t = dfloats((size_t) EXTENT * DREL);
+                kb_relproj_t<<<(EXTENT * DREL + 255) / 256, 256>>>(E.L[l].rel_proj, t);
+                E.L[l].rel_projT = t;
+            }
+            if (std::getenv("INK2_RELFA_CMP")) {
+                g_relfa_stat = dfloats(16); CK(cudaMemset(g_relfa_stat, 0, 64));
+                PF.att_ref = dfloats(((T + 63) / 64 * 64) * QD);
+            }
+        }
+#endif
     }
 }
 
@@ -3012,9 +3052,34 @@ void attention_b(const Layer& Y, Slot& S, const float* xq, int sq, const float* 
     }
     kb_kv_store<<<dim3(NKV, T), HD>>>(PF.kc, PF.vc, S.K, S.V, S.ksc, S.vsc, S.cap, pos0);
     kb_head_clip<<<dim3(NQ, T), 128>>>(P + OFF_REL, np, Y.rel_scale, DREL, REL_CLIP, Y.full, pos0);
-    kb_rel_logits<<<dim3(NQ, T), 256>>>(P + OFF_REL, np, Y.rel_proj, PF.rel);
+#ifdef STRATA_USE_HIP
+    // fused relative-bias flash attention (ink2_relpos_fa.h): int8 KV caches, prefill rows (not the verify blocks); the bias is
+    // computed in the kernel, so the [T][NQ][EXTENT] table of kb_rel_logits is not made (unless INK2_RELFA_CMP compares both)
+    const bool relfa = PF.tc && g_relfa && E.kvm >= 2 && T > SMALL_T && pos0 >= 0 && Y.rel_projT;
+#else
+    const bool relfa = false;
+#endif
+    if (!relfa || g_relfa_stat) kb_rel_logits<<<dim3(NQ, T), 256>>>(P + OFF_REL, np, Y.rel_proj, PF.rel);
     prof_lap(7);
-    if (PF.tc) {
+    auto launch_relfa = [&](float* dst) {
+#ifdef STRATA_USE_HIP
+        inkfa::Params fp{};
+        fp.q = P; fp.q_s1 = np;
+        fp.K = static_cast<const int8_t*>(S.K); fp.V = static_cast<const int8_t*>(S.V);
+        fp.ksc = reinterpret_cast<const uint16_t*>(S.ksc); fp.vsc = reinterpret_cast<const uint16_t*>(S.vsc);
+        fp.cap = S.cap;
+        fp.R = P + OFF_REL; fp.R_s1 = np; fp.rbT = Y.rel_projT;
+        fp.sink = P + OFF_SINK; fp.sink_s1 = np; fp.out = dst;
+        fp.T = T; fp.pos0 = pos0; fp.window = S.full ? 0 : WINDOW; fp.H = NQ; fp.Hkv = NKV; fp.extent = EXTENT;
+        fp.scale = 0.08838834764831845f;   // 1 / sqrt(HD)
+        inkfa::relpos_fa_i8<NREP, 2><<<dim3((T + 31) / 32, NKV), 32 * NREP * 2, inkfa::smem_bytes<NREP, 2>()>>>(fp);
+#else
+        (void) dst;
+#endif
+    };
+    if (relfa && !g_relfa_stat) {
+        launch_relfa(PF.att);
+    } else if (PF.tc) {
         const size_t nqh = (size_t) T * QD;
         kb_f32_to_f16<<<(unsigned) ((nqh + 255) / 256), 256>>>(P, np, QD, PF.qh, nqh);
         // verify blocks: the keys split over blocks (8 blocks would walk the whole context otherwise)
@@ -3027,6 +3092,11 @@ void attention_b(const Layer& Y, Slot& S, const float* xq, int sq, const float* 
                                                                  S.full ? 0 : WINDOW, pos0, T, PF.att, ns, PF.spm,
                                                                  PF.spl, PF.spo);
         if (ns > 1) kb_attn_merge_split<<<dim3(NQ, T), HD>>>(PF.spm, PF.spl, PF.spo, ns, PF.att);
+        if (relfa && g_relfa_stat) {   // diagnostic: kb_attn_tc's result is the reference, the fused kernel's result carries on
+            CK(cudaMemcpyAsync(PF.att_ref, PF.att, nqh * 4, cudaMemcpyDeviceToDevice));
+            launch_relfa(PF.att);
+            k_cmp_n<<<256, 256>>>(PF.att, PF.att_ref, nqh, g_relfa_stat, S.full ? 0 : 4);
+        }
     } else {
         kb_attn<<<dim3((T + FQ - 1) / FQ, NQ), 256, FA_SMEM>>>(P, np, S.K, S.V, S.ksc, S.vsc, PF.rel, S.cap, S.full ? 0 : WINDOW, pos0,
                                                              T, PF.att);
@@ -3845,6 +3915,7 @@ int main(int argc, char** argv) {
     if (const char* r = std::getenv("INK2_ABL")) g_abl = std::atoi(r);
     g_attn_old = std::getenv("INK2_ATTN_OLD") != nullptr;
     g_gemm_f16out = std::getenv("INK2_GEMM_F32OUT") == nullptr;
+    if (const char* r = std::getenv("INK2_RELFA")) g_relfa = std::atoi(r) != 0;
     if (const char* r = std::getenv("INK2_ATTN_NOISE")) g_att_noise = (float) std::atof(r);
     if (const char* r = std::getenv("INK2_ATTN_GY")) g_attn_gy = std::max(1, std::atoi(r));
     if (const char* r = std::getenv("INK2_FAKE_POS")) g_fake_pos = std::max(0, std::atoi(r));
@@ -4241,6 +4312,13 @@ int main(int argc, char** argv) {
         float s[2];
         CK(cudaMemcpy(s, g_h16_stat, 8, cudaMemcpyDeviceToHost));
         std::printf("\nfp16 projection products (INK2_H16_CHECK): largest finite |value| %.1f (fp16 limit 65504), values above 60000 or not finite: %.0f\n", s[0], s[1]);
+    }
+    if (g_relfa_stat) {
+        float s[16];
+        CK(cudaMemcpy(s, g_relfa_stat, 64, cudaMemcpyDeviceToHost));
+        std::printf("\nrelpos_fa vs kb_attn_tc (prefill attention, same inputs, every call of the run):\n");
+        std::printf("  global layers : max |diff| %.3e, max |ref| %.3e, mean relative difference %.3e, non-finite values %.0f\n", s[0], s[1], s[2] / std::max(s[3], 1e-30f), s[8]);
+        std::printf("  sliding layers: max |diff| %.3e, max |ref| %.3e, mean relative difference %.3e, non-finite values %.0f\n", s[4], s[5], s[6] / std::max(s[7], 1e-30f), s[9]);
     }
     if (g_cmp_stat) {
         float s[8];
