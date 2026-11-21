@@ -2518,6 +2518,10 @@ void alloc_prefill() {
     PF.ids = ints(T * TOPK); PF.rows = ints(T * TOPK); PF.slot = ints(T * TOPK);
     PF.tile_e = ints(T * TOPK / FM + NE); PF.tile_r0 = ints(T * TOPK / FM + NE); PF.ntiles = ints(1);
     PF.eoff = ints(NE); PF.ecnt = ints(NE);
+#ifdef STRATA_USE_HIP
+    // gfx11 allows 64 KiB of LDS per block: the fp32 fallback tile (FA_SMEM = 83 KB) cannot launch there, --tc 1 (47 KB) is the prefill path
+    if (FA_SMEM <= 65536)
+#endif
     CK(cudaFuncSetAttribute(kb_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) FA_SMEM));
     if (E.xhost) {
         CK(cudaStreamCreateWithFlags(&PF.cs, cudaStreamNonBlocking));
