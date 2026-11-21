@@ -1734,6 +1734,20 @@ __global__ void kb_f32_to_f16(const float* __restrict__ x, int ld, int K, half* 
     const size_t t = i / K, k = i % K;
     y[i] = __float2half_rn(x[t * ld + k]);
 }
+// h [T][n] (fp16, row stride n) -> y [T][n] (fp32, row stride ldy): the product of an fp16-output GEMM back into the fp32 buffers
+// stat (INK2_H16_CHECK=1, else null): stat[0] = largest finite |value| (float bits, atomicMax), stat[1] = count of values above
+// 60000 or not finite (fp16 overflows at 65504)
+__global__ void kb_h16_to_f32(const half* __restrict__ h, int n, float* __restrict__ y, int ldy, float* stat) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    const float v = __half2float(h[(size_t) blockIdx.y * n + j]);
+    y[(size_t) blockIdx.y * ldy + j] = v;
+    if (stat) {
+        const float a = fabsf(v);
+        if (a < 1e30f) atomicMax(reinterpret_cast<unsigned*>(stat), __float_as_uint(a));
+        if (!(a <= 60000.0f)) atomicAdd(stat + 1, 1.0f);
+    }
+}
 __global__ void kb_bf16_to_f16(const uint16_t* __restrict__ src, half* __restrict__ dst, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half_rn(__uint_as_float((uint32_t) src[i] << 16));
@@ -2222,6 +2236,8 @@ int g_attn_gy = 512;       // INK2_ATTN_GY: most blocks per KV head in the globa
 float *g_cmp_ref = nullptr, *g_cmp_stat = nullptr;   // INK2_ATTN_CMP=1: run both decode attentions on every call and compare (diagnostic)
 float g_att_noise = 0.0f;                            // INK2_ATTN_NOISE=eps: control experiment, see k_att_noise
 int g_fake_pos = 0;                                  // INK2_FAKE_POS=N (timing only, int8 KV): the generation starts at position N over a zeroed cache
+bool g_gemm_f16out = true;                           // INK2_GEMM_F32OUT=1: the prefill's --tc 1 projection GEMMs write fp32 (slow GemmEx path) instead of fp16
+float* g_h16_stat = nullptr;                         // INK2_H16_CHECK=1: largest fp16 product and count of overflow-range values (see kb_h16_to_f32)
 
 Engine E;
 
@@ -2787,7 +2803,7 @@ struct Prefill {
     int TP = 512;   // chunk capacity
     bool tc = false;   // --tc 1: fp16 tensor-core products (NVFP4 experts, attention proj / wo)
     cublasHandle_t cb = nullptr, cbh = nullptr;   // fp32 (pedantic) / fp16 tensor-op handles
-    half *wh = nullptr, *xh = nullptr, *qh = nullptr;   // fp16 weight / activation / query scratch
+    half *wh = nullptr, *xh = nullptr, *qh = nullptr, *yh = nullptr;   // fp16 weight / activation / query / GEMM-output scratch
     float* wf = nullptr;   // fp32 copy of one dense matrix (or a slice of the unembedding)
     size_t wf_cap = 0;
     float *x0, *h, *out, *B, *preB, *pre_h, *prev, *msgs, *a, *xq, *xk, *xv, *P, *kc, *vc, *rel, *att, *attn_out, *att2,
@@ -2868,6 +2884,8 @@ void alloc_prefill() {
         PF.wh = (half*) dalloc((size_t) PF.np_max * H * 2);
         PF.xh = (half*) dalloc(3 * T * QD * 2);
         PF.qh = (half*) dalloc(((T + 63) / 64 * 64) * QD * 2);
+        if (g_gemm_f16out) PF.yh = (half*) dalloc(T * (size_t) std::max(PF.np_max, H) * 2);
+        if (g_gemm_f16out && std::getenv("INK2_H16_CHECK")) { g_h16_stat = dfloats(2); CK(cudaMemset(g_h16_stat, 0, 8)); }
     }
 }
 
@@ -2884,11 +2902,17 @@ void hgemm(const DMat& W, bool wcvt, int first, int n, const float* X, int ldx, 
     const size_t nx = (size_t) T * K;
     kb_f32_to_f16<<<(unsigned) ((nx + 255) / 256), 256>>>(X, ldx, K, xh, nx);
     const float one = 1.0f, zero = 0.0f;
+    // fp32 accumulation either way.  The fp32-output GemmEx (f16 in, f32 out) runs 9-12 TFLOP/s on gfx1100, the fp16-output one
+    // 90 TFLOP/s on the same shape (tests/card_bench.cpp); the product is rounded to fp16 (as the inputs already are) and widened
+    // back by kb_h16_to_f32.  INK2_GEMM_F32OUT=1 keeps the fp32-output call.
+    const bool h16 = g_gemm_f16out && PF.yh;
     if (cublasGemmEx(PF.cbh, CUBLAS_OP_T, CUBLAS_OP_N, n, T, K, &one, PF.wh + (size_t) first * K, CUDA_R_16F, K, xh,
-                     CUDA_R_16F, K, &zero, Y, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                     CUDA_R_16F, K, &zero, h16 ? (void*) PF.yh : (void*) Y, h16 ? CUDA_R_16F : CUDA_R_32F, h16 ? n : ldy,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         std::fprintf(stderr, "cublasGemmEx failed (%d x %d x %d)\n", n, T, K);
         std::exit(1);
     }
+    if (h16) kb_h16_to_f32<<<dim3((n + 255) / 256, T), 256>>>(PF.yh, n, Y, ldy, g_h16_stat);
 }
 
 // rows [first, first + n) of W (BF16) into PF.wf as fp32
@@ -3820,6 +3844,7 @@ int main(int argc, char** argv) {
     g_prof = std::getenv("INK2_PROF") != nullptr;
     if (const char* r = std::getenv("INK2_ABL")) g_abl = std::atoi(r);
     g_attn_old = std::getenv("INK2_ATTN_OLD") != nullptr;
+    g_gemm_f16out = std::getenv("INK2_GEMM_F32OUT") == nullptr;
     if (const char* r = std::getenv("INK2_ATTN_NOISE")) g_att_noise = (float) std::atof(r);
     if (const char* r = std::getenv("INK2_ATTN_GY")) g_attn_gy = std::max(1, std::atoi(r));
     if (const char* r = std::getenv("INK2_FAKE_POS")) g_fake_pos = std::max(0, std::atoi(r));
@@ -4211,6 +4236,11 @@ int main(int argc, char** argv) {
         FILE* f = std::fopen(rec_path.c_str(), "wb");
         std::fwrite(r.data(), 4, rec_n, f);
         std::fclose(f);
+    }
+    if (g_h16_stat) {
+        float s[2];
+        CK(cudaMemcpy(s, g_h16_stat, 8, cudaMemcpyDeviceToHost));
+        std::printf("\nfp16 projection products (INK2_H16_CHECK): largest finite |value| %.1f (fp16 limit 65504), values above 60000 or not finite: %.0f\n", s[0], s[1]);
     }
     if (g_cmp_stat) {
         float s[8];
