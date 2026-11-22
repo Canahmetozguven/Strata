@@ -2269,7 +2269,9 @@ bool g_unembed_guard = true;                         // INK2_UNEMBED_GUARD=0: no
 double g_unembed_slow_ms = 8.0;                      // INK2_UNEMBED_SLOW_MS: the product counts as slow above this (VRAM-resident: ~1-2 ms)
 bool g_unembed_host = false;                         // INK2_UNEMBED_HOST: the matrix was put into pinned host memory on purpose (never cudaFree it)
 int g_audit_every = 0;                               // INK2_SERVE_AUDIT_EVERY=N: also audit after every N-th request
-int g_fa_nqt = 2;                                    // INK2_FA_NQT=1|2|3: query tiles of 16 per block of the fused prefill attention
+int g_fa_tk = 32;                                    // INK2_FA_TK=32|64: keys per LDS tile of the transposed kernel
+int g_fa_t = 1;                                      // INK2_FA_T=0: the older fused prefill attention (relpos_fa_i8) instead of the transposed one (relpos_fa_i8t)
+int g_fa_nqt = 4;                                    // INK2_FA_NQT: query tiles of 16 per block of the fused prefill attention (transposed kernel: 1-6, 8; older kernel: 1-3, default 2)
 int g_gate_ks = 18;                                  // INK2_GATE_SPLITK=n: K split of the message gates' down product in the prefill (1: one GEMM; must divide 2H)
 constexpr int GATE_KS_MAX = 18;
 bool g_serve_stats = false;                           // INK2_SERVE_STATS=1: per-request statistics on stderr in --serve
@@ -3183,7 +3185,12 @@ void attention_b(const Layer& Y, Slot& S, const float* xq, int sq, const float* 
         fp.sink = P + OFF_SINK; fp.sink_s1 = np; fp.out = dst;
         fp.T = T; fp.pos0 = pos0; fp.window = S.full ? 0 : WINDOW; fp.H = NQ; fp.Hkv = NKV; fp.extent = EXTENT;
         fp.scale = 0.08838834764831845f;   // 1 / sqrt(HD)
-        if (g_fa_nqt == 1) inkfa::relpos_fa_i8<NREP, 1><<<dim3((T + 15) / 16, NKV), 32 * NREP * 1, inkfa::smem_bytes<NREP, 1>()>>>(fp);
+        if (g_fa_t) {   // INK2_FA_T=1: the transposed kernel (P stays in registers); INK2_FA_TK: keys per LDS tile
+#define INK2_FAT(NQ_, TK_) inkfa::relpos_fa_i8t<NREP, NQ_, TK_><<<dim3((T + 16 * NQ_ - 1) / (16 * NQ_), NKV), 32 * NREP * NQ_, inkfa::smem_bytes_t<NREP, NQ_, TK_>()>>>(fp)
+            if (g_fa_tk == 32) { if (g_fa_nqt == 1) INK2_FAT(1, 32); else if (g_fa_nqt == 3) INK2_FAT(3, 32); else if (g_fa_nqt == 4) INK2_FAT(4, 32); else if (g_fa_nqt == 5) INK2_FAT(5, 32); else if (g_fa_nqt == 6) INK2_FAT(6, 32); else if (g_fa_nqt == 8) INK2_FAT(8, 32); else INK2_FAT(2, 32); }
+            else { if (g_fa_nqt == 1) INK2_FAT(1, 64); else if (g_fa_nqt == 3) INK2_FAT(3, 64); else if (g_fa_nqt == 4) INK2_FAT(4, 64); else INK2_FAT(2, 64); }
+#undef INK2_FAT
+        } else if (g_fa_nqt == 1) inkfa::relpos_fa_i8<NREP, 1><<<dim3((T + 15) / 16, NKV), 32 * NREP * 1, inkfa::smem_bytes<NREP, 1>()>>>(fp);
         else if (g_fa_nqt == 3) inkfa::relpos_fa_i8<NREP, 3><<<dim3((T + 47) / 48, NKV), 32 * NREP * 3, inkfa::smem_bytes<NREP, 3>()>>>(fp);
         else inkfa::relpos_fa_i8<NREP, 2><<<dim3((T + 31) / 32, NKV), 32 * NREP * 2, inkfa::smem_bytes<NREP, 2>()>>>(fp);
 #else
@@ -4314,6 +4321,8 @@ int main(int argc, char** argv) {
     g_serve_stats = std::getenv("INK2_SERVE_STATS") != nullptr;
     g_fast_host = std::getenv("INK2_DECODE_SYNC") == nullptr;
     if (const char* r = std::getenv("INK2_FA_NQT")) g_fa_nqt = std::atoi(r);
+    if (const char* r = std::getenv("INK2_FA_T")) g_fa_t = std::atoi(r);
+    if (const char* r = std::getenv("INK2_FA_TK")) g_fa_tk = std::atoi(r);
     if (const char* r = std::getenv("INK2_GATE_SPLITK")) g_gate_ks = std::max(1, std::min(GATE_KS_MAX, std::atoi(r)));
     g_sec = g_serve_stats && std::getenv("INK2_DEC_SECTIONS") != nullptr;
     if (const char* r = std::getenv("INK2_SERVE_AUDIT_EVERY")) g_audit_every = std::atoi(r);
