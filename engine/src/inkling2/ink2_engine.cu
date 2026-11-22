@@ -2270,6 +2270,7 @@ double g_unembed_slow_ms = 8.0;                      // INK2_UNEMBED_SLOW_MS: th
 bool g_unembed_host = false;                         // INK2_UNEMBED_HOST: the matrix was put into pinned host memory on purpose (never cudaFree it)
 int g_audit_every = 0;                               // INK2_SERVE_AUDIT_EVERY=N: also audit after every N-th request
 bool g_serve_stats = false;                           // INK2_SERVE_STATS=1: per-request statistics on stderr in --serve
+bool g_fast_host = true;                             // INK2_DECODE_SYNC=1: the old host side of a decode step (pageable copies, blocking logits copy)
 // INK2_SERVE_STATS=1: per-token decode accounting for --serve (diagnostic for the slow decode states of results/slow_state): the GPU time of every
 // decode-graph launch (events), the shader clock (a one-thread probe kernel right after the graph: clock64 is a 20-bit counter, read over ~10 us
 // against the 100 MHz wall counter; a lone wave, so it shows the clock of the power state the card is in), and the host time of the rest of a step.
@@ -2280,6 +2281,7 @@ struct TokProf {
     cudaEvent_t ea[MAXT], eb[MAXT];
     float* d_mhz = nullptr;
     double wall_step = 0.0, wall_sample = 0.0;
+    double h_pos = 0.0, h_emb = 0.0, h_launch = 0.0, h_sync = 0.0, h_copy = 0.0;   // host time of the parts of a step: position copy, embedding row, graph launch call, wait for the GPU, logits copy
 };
 TokProf g_tp;
 __global__ void k_clock_probe(float* out, int idx) {
@@ -2293,7 +2295,26 @@ __global__ void k_clock_probe(float* out, int idx) {
     out[idx] = 0.0f;
 #endif
 }
-float* g_h16_stat = nullptr;                         // INK2_H16_CHECK=1: largest fp16 product and count of overflow-range values (see kb_h16_to_f32)
+// INK2_DEC_SECTIONS=1 (with --serve and INK2_SERVE_STATS=1): one-thread kernels inside the decode graph write the 100 MHz wall counter between the
+// sections of every layer application (~530 extra launches, about 0.5 ms per token: a diagnostic, not for speed runs), so that the device time of
+// each section is known.  Section s of visit v is stamp v * NSEC + s; four more stamps bracket the whole forward pass.
+constexpr int NVISIT = NL + (PASSES - 1) * NLOOP, NSEC = 11, SEC_SLOTS = 128, SEC_NST = NVISIT * NSEC + 6;
+bool g_sec = false;
+int g_visit = 0;
+bool g_visit_full[NVISIT];
+unsigned long long* g_sec_buf = nullptr;   // [SEC_SLOTS][SEC_NST]
+int* g_sec_ctr = nullptr;                  // graph launches so far (the last stamp of a forward pass increments it)
+__global__ void k_stamp(unsigned long long* buf, int* ctr, int sid, int last, int back) {
+#ifdef STRATA_USE_HIP
+    buf[(size_t) ((*ctr - back) & (SEC_SLOTS - 1)) * SEC_NST + sid] = (unsigned long long) wall_clock64();
+    if (last) *ctr += 1;
+#endif
+}
+void stamp(int sid, int last = 0, int back = 0) {
+    if (g_sec) k_stamp<<<1, 1, 0, cudaStreamPerThread>>>(g_sec_buf, g_sec_ctr, sid, last, back);
+}
+#define SEC(s) stamp(g_visit * NSEC + (s))
+float* g_h16_stat = nullptr;                        // INK2_H16_CHECK=1: largest fp16 product and count of overflow-range values (see kb_h16_to_f32)
 
 Engine E;
 
@@ -2666,6 +2687,7 @@ void attention(const Layer& Y, Slot& S, const float* xq, const float* xk, const 
         default: k_gemv_bf16_qkv<4><<<g, 256, sm>>>(Y.proj.d, xq, xk, xv, Y.off_k, Y.off_v, P, N, K);
         }
     }
+    SEC(2);
     float *q = P, *k = P + Y.off_k, *v = P + Y.off_v;
     float *rs = P + OFF_REL, *sink = P + OFF_SINK, *gate = P + OFF_GATE;
     static_assert(HD == 128, "k_attn_prep: 128-thread blocks for q heads, rs heads and k / v groups");
@@ -2675,6 +2697,7 @@ void attention(const Layer& Y, Slot& S, const float* xq, const float* xk, const 
     else
         k_attn_prep<false><<<2 * NQ + NKV, 128>>>(q, Y.q_scale, rs, Y.rel_scale, Y.rel_proj, E.rel, 0, k, v, S.khist,
                                                  S.vhist, Y.k_conv, Y.v_conv, S.K, S.V, S.ksc, S.vsc, S.cap, E.d_pos);
+    SEC(3);
     const int nch = S.full ? E.nchunk_full : E.nchunk_slide;
     if (!(g_abl & 1)) {
         auto run_old = [&] {
@@ -2700,7 +2723,9 @@ void attention(const Layer& Y, Slot& S, const float* xq, const float* xk, const 
         }
         if (g_att_noise > 0.0f) k_att_noise<<<QD / 256, 256>>>(E.att, g_att_noise, E.d_pos, g_slot);
     }
+    SEC(4);
     if (!(g_abl & 4)) gemv(Y.wo, E.att, E.attn_out);
+    SEC(5);
 }
 
 // offload: make layer l's experts ids[0..n) resident (plan + fetch, device side, graph-capturable)
@@ -2717,7 +2742,9 @@ void moe(const Layer& Y, const float* x, const float* r, float* mhist, const flo
     k_gemv_bf16_rowblock<<<NE, 256>>>(Y.router.d, x, E.rl, H);
     k_router<<<1, NE>>>(E.rl, Y.router_bias, E.ids, E.wts);
     if (E.rec_mode == 1) k_rec_ids<<<1, TOPK>>>(E.ids, E.rec + (size_t) g_slot * E.ctx * TOPK, E.d_pos);
+    SEC(7);
     if (E.xhost) expert_cache(int(&Y - E.L), E.ids, TOPK);
+    SEC(8);
     const Experts& X = Y.ex;
     if (g_abl & 2) {
         // measurement only (INK2_ABL=2): expert products skipped
@@ -2734,7 +2761,9 @@ void moe(const Layer& Y, const float* x, const float* r, float* mhist, const flo
         switch (g_sel_rpw) { case 1: SEL(1) break; case 2: SEL(2) break; case 8: SEL(8) break; default: SEL(4) }
 #undef SEL
     }
+    SEC(9);
     k_moe_tail<<<(H + 255) / 256, 256>>>(E.ey, E.wts, mhist, mlp_conv, r, out, E.d_pos);
+    SEC(10);
 }
 
 // one layer application: input E.h, block states Bbuf[0..nB), output E.out; msgs = 4 x H or nullptr
@@ -2773,6 +2802,7 @@ void layer_forward(int l, Slot& S, int nB, const float* msgs) {
         message_gates(3, g3, x3, m3, y3, nw3, yn3);
         xq = E.xq; xk = E.xk; xv = E.xv;
     }
+    SEC(1);
     attention(Y, S, xq, xk, xv);
     int ns;
     const float* r;
@@ -2797,6 +2827,7 @@ void layer_forward(int l, Slot& S, int nB, const float* msgs) {
         float* yn1[1] = {E.mn};
         message_gates(1, g1, x1, m1, y1, nw1, yn1);
     }
+    SEC(6);
     moe(Y, E.mn, r, S.mhist, Y.mlp_conv, E.out);
     if (l % BLOCK == 0) copy(stack_h, E.h, H);   // B gets the layer's input (the caller counts it)
 }
@@ -2821,12 +2852,16 @@ __global__ void k_feat_store(const float* __restrict__ x, float* __restrict__ ri
     if (i < H) ring[((size_t) (*d_pos % FRING) * 4 + tap) * H + i] = x[i];
 }
 void forward_device() {
+    stamp(NVISIT * NSEC);
     rms(E.emb_in, E.embed_norm, E.h);
     int nB = 0, visit = 0;
     auto run = [&](int l, int slot, const float* msgs) {
         g_slot = slot;
         if (g_fring && (visit == 5 || visit == 23 || visit == 41))
             k_feat_store<<<H / 256, 256>>>(E.h, g_fring, E.d_pos, visit == 5 ? 0 : visit == 23 ? 1 : 2);
+        g_visit = visit;
+        g_visit_full[visit] = E.L[l].full;
+        SEC(0);
         ++visit;
         layer_forward(l, E.S[slot], nB, msgs);
         if (l % BLOCK == 0) ++nB;
@@ -2853,10 +2888,13 @@ void forward_device() {
     copy(E.Bbuf + (size_t) nB * H, E.h, H);
     attnres(E.Bbuf, nB + 1, E.final_query, 1, nullptr, E.norm, nullptr, nullptr, E.mn);
     if (g_fring) k_feat_store<<<H / 256, 256>>>(E.mn, g_fring, E.d_pos, 3);
+    stamp(NVISIT * NSEC + 1);
     if (!(g_abl & 8)) {
         gemv(E.unembed, E.mn, E.logits, VOCAB);
+        stamp(NVISIT * NSEC + 2);
         k_softcap<<<(VOCAB + 255) / 256, 256>>>(E.logits, VOCAB, LOGIT_CAP);
     }
+    stamp(NVISIT * NSEC + 3, 1);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -4083,11 +4121,57 @@ void unembed_guard(bool spec, const char* when) {
     }
 }
 
+// INK2_DEC_SECTIONS=1: the device time of each section of the decode graph, averaged over the tokens decoded since graph launch count c0 (see k_stamp)
+void print_sections(int c0) {
+    int c1 = 0;
+    CK(cudaMemcpy(&c1, g_sec_ctr, 4, cudaMemcpyDeviceToHost));
+    const int n = std::min(c1 - c0, SEC_SLOTS);
+    if (n <= 0) return;
+    std::vector<unsigned long long> b((size_t) SEC_SLOTS * SEC_NST);
+    CK(cudaMemcpy(b.data(), g_sec_buf, b.size() * 8, cudaMemcpyDeviceToHost));
+    double sec[NSEC] = {0}, att_slide = 0, att_full = 0, emb = 0, fin = 0, unemb = 0, cap = 0, total = 0, lat = 0, tail = 0, idle = 0;
+    int nfull = 0;
+    for (int v = 0; v < NVISIT; ++v) nfull += g_visit_full[v] ? 1 : 0;
+    const int B0 = NVISIT * NSEC;
+    for (int t = 0; t < n; ++t) {
+        const unsigned long long* s = &b[(size_t) ((c1 - 1 - t) & (SEC_SLOTS - 1)) * SEC_NST];
+        auto us = [&](int a, int e) { return (double) (long long) (s[e] - s[a]) * 0.01; };   // 100 MHz ticks -> us
+        emb += us(B0, 0);
+        for (int v = 0; v < NVISIT; ++v) {
+            if (v > 0) sec[0] += us((v - 1) * NSEC + 10, v * NSEC);
+            for (int k = 1; k < NSEC; ++k) {
+                const double d = us(v * NSEC + k - 1, v * NSEC + k);
+                if (k == 4) (g_visit_full[v] ? att_full : att_slide) += d;
+                else sec[k] += d;
+            }
+        }
+        fin += us((NVISIT - 1) * NSEC + 10, B0 + 1);
+        unemb += us(B0 + 1, B0 + 2);
+        cap += us(B0 + 2, B0 + 3);
+        total += us(B0, B0 + 3);
+        lat += us(B0 + 4, B0);
+        tail += us(B0 + 3, B0 + 5);
+        if (t + 1 < n) {   // the GPU's idle time between the previous token's graph and this one's (device clock)
+            const unsigned long long* o = &b[(size_t) ((c1 - 2 - t) & (SEC_SLOTS - 1)) * SEC_NST];
+            idle += (double) (long long) (s[B0] - o[B0 + 3]) * 0.01;
+        }
+    }
+    const double f = 1.0 / (1000.0 * n);
+    std::fprintf(stderr, "[serve-sec] steps=%d, device ms per token: total %.2f = embed-norm %.2f + between layers %.2f + pre-attention gates %.2f + qkv %.2f + attention prep %.2f + "
+                         "attention full(%d visits) %.2f + sliding(%d) %.2f + wo %.2f + attn tail/mlp gates %.2f + router %.2f + expert cache %.2f + expert products %.2f + "
+                         "moe tail %.2f + final attnres %.2f + unembed %.2f + softcap %.3f\n",
+                 n, total * f, emb * f, sec[0] * f, sec[1] * f, sec[2] * f, sec[3] * f, nfull, att_full * f, NVISIT - nfull, att_slide * f, sec[5] * f, sec[6] * f, sec[7] * f,
+                 sec[8] * f, sec[9] * f, sec[10] * f, fin * f, unemb * f, cap * f);
+    std::fprintf(stderr, "[serve-gap] device ms per token: from the stamp before the graph launch to the graph's first kernel %.3f, from its last kernel to the stamp after it %.3f; GPU idle between one token's graph and the next %.3f\n", lat * f, tail * f, n > 1 ? idle / (1000.0 * (n - 1)) : 0.0);
+}
+
 int main(int argc, char** argv) {
     g_prof = std::getenv("INK2_PROF") != nullptr;
     if (const char* r = std::getenv("INK2_ABL")) g_abl = std::atoi(r);
     g_attn_old = std::getenv("INK2_ATTN_OLD") != nullptr;
     g_serve_stats = std::getenv("INK2_SERVE_STATS") != nullptr;
+    g_fast_host = std::getenv("INK2_DECODE_SYNC") == nullptr;
+    g_sec = g_serve_stats && std::getenv("INK2_DEC_SECTIONS") != nullptr;
     if (const char* r = std::getenv("INK2_SERVE_AUDIT_EVERY")) g_audit_every = std::atoi(r);
     if (const char* r = std::getenv("INK2_UNEMBED_GUARD")) g_unembed_guard = std::atoi(r) != 0;
     if (const char* r = std::getenv("INK2_UNEMBED_SLOW_MS")) g_unembed_slow_ms = std::atof(r);
@@ -4180,12 +4264,44 @@ int main(int argc, char** argv) {
         CK(cudaHostAlloc((void**) &PF.rows_host, (size_t) DBLK * VOCAB * 4, cudaHostAllocDefault));
         g_fring = dfloats((size_t) FRING * 4 * H);
     }
+    if (g_sec) {
+        g_sec_buf = (unsigned long long*) dalloc((size_t) SEC_SLOTS * SEC_NST * 8);
+        g_sec_ctr = (int*) dalloc(4);
+        CK(cudaMemset(g_sec_ctr, 0, 4));
+    }
     if (E.xhost) setup_offload();
 
     vec logits(VOCAB);
+    // host side of a decode step (INK2_DECODE_SYNC=1: the old path): pinned staging for the embedding row, the position and the logits (async copies, no
+    // staging through a driver buffer), and the wait for the logits is a poll on an event instead of a blocking copy.  The pinned input buffer is only
+    // reused after a step that waited for its copies (want_logits).
+    float* pin_in = nullptr;   // [H floats: embedding row][1 int: position]
+    float* pin_logits = nullptr;
+    cudaEvent_t ev_done = nullptr;
     auto step = [&](int tok, int pos, bool want_logits) {
-        CK(cudaMemcpyAsync(E.d_pos, &pos, 4, cudaMemcpyHostToDevice));
-        upload_embed(tok);
+        const bool fast = g_fast_host && want_logits;
+        const double h0 = g_tp.on ? now_ms() : 0.0;
+        double h1 = 0.0, h2 = 0.0;
+        if (fast) {
+            if (!pin_in) {
+                CK(cudaHostAlloc((void**) &pin_in, (size_t) (H + 1) * 4, cudaHostAllocDefault));
+                CK(cudaHostAlloc((void**) &pin_logits, (size_t) VOCAB * 4, cudaHostAllocDefault));
+                CK(cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming));
+            }
+            for (int i = 0; i < H; ++i) {
+                const uint32_t u = (uint32_t) E.embed[(size_t) tok * H + i] << 16;
+                std::memcpy(&pin_in[i], &u, 4);
+            }
+            std::memcpy(&pin_in[H], &pos, 4);
+            CK(cudaMemcpyAsync(E.d_pos, &pin_in[H], 4, cudaMemcpyHostToDevice, cudaStreamPerThread));
+            CK(cudaMemcpyAsync(E.emb_in, pin_in, (size_t) H * 4, cudaMemcpyHostToDevice, cudaStreamPerThread));
+            h1 = h2 = g_tp.on ? now_ms() : 0.0;
+        } else {
+            CK(cudaMemcpyAsync(E.d_pos, &pos, 4, cudaMemcpyHostToDevice));
+            h1 = g_tp.on ? now_ms() : 0.0;
+            upload_embed(tok);
+            h2 = g_tp.on ? now_ms() : 0.0;
+        }
         if (!E.graph) {
             forward_device();
         } else {
@@ -4198,14 +4314,32 @@ int main(int argc, char** argv) {
             }
             const bool tp = g_tp.on && g_tp.n < TokProf::MAXT;
             if (tp) CK(cudaEventRecord(g_tp.ea[g_tp.n], cudaStreamPerThread));
+            if (tp) stamp(NVISIT * NSEC + 4);   // before the launch: the gap to the graph's first stamp is the launch latency
             CK(cudaGraphLaunch(E.exec, cudaStreamPerThread));
+            if (tp) stamp(NVISIT * NSEC + 5, 0, 1);   // after the graph: the gap to its last stamp is the tail
             if (tp) {
                 CK(cudaEventRecord(g_tp.eb[g_tp.n], cudaStreamPerThread));
                 k_clock_probe<<<1, 1, 0, cudaStreamPerThread>>>(g_tp.d_mhz, g_tp.n);
                 ++g_tp.n;
             }
         }
-        if (want_logits) CK(cudaMemcpy(logits.data(), E.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
+        const double h3 = g_tp.on ? now_ms() : 0.0;
+        double h4 = h3;
+        if (fast) {
+            CK(cudaMemcpyAsync(pin_logits, E.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            CK(cudaEventRecord(ev_done, cudaStreamPerThread));
+            cudaError_t q;
+            while ((q = cudaEventQuery(ev_done)) == cudaErrorNotReady) {}
+            CK(q);
+            h4 = g_tp.on ? now_ms() : 0.0;
+            std::memcpy(logits.data(), pin_logits, (size_t) VOCAB * 4);
+        } else {
+            if (g_tp.on && want_logits) { CK(cudaStreamSynchronize(cudaStreamPerThread)); h4 = now_ms(); }   // measurement: wait and copy timed apart
+            if (want_logits) CK(cudaMemcpy(logits.data(), E.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
+        }
+        if (g_tp.on) {
+            g_tp.h_pos += h1 - h0; g_tp.h_emb += h2 - h1; g_tp.h_launch += h3 - h2; g_tp.h_sync += h4 - h3; g_tp.h_copy += now_ms() - h4;
+        }
     };
     // warm-up at position 0 (builds the decode graph outside any timing; position 0 is rewritten by the first prompt)
     step(0, 0, false);
@@ -4404,13 +4538,16 @@ int main(int argc, char** argv) {
                 }, &stop);
                 if (stop.load() && std::strcmp(finish, "stop") != 0) finish = "cancel";
             }
+            int sc0 = 0;
             if (g_serve_stats) {   // per-token accounting (see TokProf)
+                if (g_sec) CK(cudaMemcpy(&sc0, g_sec_ctr, 4, cudaMemcpyDeviceToHost));
                 if (!g_tp.d_mhz) {
                     CK(cudaMalloc(&g_tp.d_mhz, TokProf::MAXT * sizeof(float)));
                     for (int i = 0; i < TokProf::MAXT; ++i) { CK(cudaEventCreate(&g_tp.ea[i])); CK(cudaEventCreate(&g_tp.eb[i])); }
                 }
                 CK(cudaMemset(g_tp.d_mhz, 0, TokProf::MAXT * sizeof(float)));
                 g_tp.on = !spec; g_tp.n = 0; g_tp.wall_step = g_tp.wall_sample = 0.0;
+                g_tp.h_pos = g_tp.h_emb = g_tp.h_launch = g_tp.h_sync = g_tp.h_copy = 0.0;
             }
             for (int k = 0; k < (spec ? 0 : max_new); ++k) {
                 if (stop.load()) { finish = "cancel"; break; }
@@ -4451,6 +4588,9 @@ int main(int argc, char** argv) {
                                          "sample+print %.3f ms  shader clock %s %.0f MHz (min %.0f max %.0f)\n",
                                  g_tp.n, g_tp.wall_step / ntok, sum / ntok, mn, mx, (g_tp.wall_step - sum) / ntok, g_tp.wall_sample / std::max(1.0, (double) gen.size()),
                                  cn ? "mean" : "n/a", cn ? cs / cn : 0.0, cn ? cmn : 0.0, cn ? cmx : 0.0);
+                    std::fprintf(stderr, "[serve-host] per step: position copy %.3f ms, embedding row %.3f, graph launch call %.3f, wait for the GPU %.3f, logits copy %.3f\n",
+                                 g_tp.h_pos / ntok, g_tp.h_emb / ntok, g_tp.h_launch / ntok, g_tp.h_sync / ntok, g_tp.h_copy / ntok);
+                    if (g_sec) print_sections(sc0);
                 }
                 if (serve_req < 3 || (g_audit_every > 0 && serve_req % g_audit_every == 0)) {
                     char wb[48];
