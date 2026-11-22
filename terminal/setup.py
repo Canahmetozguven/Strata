@@ -811,6 +811,141 @@ OWN_PATH_FAMILIES = {
 }
 PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and tests that import it)
 
+# Tencent Hy4-Flash (220B-A12B), Strata's own `.strata` v1.0 builds: a family with its own engine program (strata-hy4, a component like a model shape's engine), its own files
+# (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
+# the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
+from strata_control import hy4_family, hy4_fit, inkling_family, inkling_fit  # noqa: E402
+HY4_FAMILIES = {
+    hy4_family.FAMILY: {
+        "title": hy4_family.TITLE, "by": hy4_family.BY, "tag": hy4_family.TAG, "name": hy4_family.FAMILY, "arch": hy4_family.ARCH, "hy4": True, "vision": hy4_family.DEFAULT_VISION,
+        "about": "a very large 220B-A12B mixture-of-experts model (12B active): runs from RAM and the SSD on a PC with 32 GB or more; the Engram file is read from the SSD",
+        "license": "Tencent's base model license: https://huggingface.co/tencent/Hy4-flash",
+        "models": {b: {"about": hy4_family.BUILD_ABOUT[b], "ram_gb": int(-(-hy4_fit.BUILDS[b]["footprint_gb"] // 1))} for b in hy4_fit.ORDER[::-1]},
+    }
+}
+INKLING_FAMILIES = {
+    inkling_family.FAMILY: {
+        "title": inkling_family.TITLE, "by": inkling_family.BY, "tag": inkling_family.TAG, "name": inkling_family.FAMILY, "arch": inkling_family.ARCH, "inkling": True, "vision": inkling_family.DEFAULT_VISION,
+        "about": "a fast 26.4B-A3.4B (5.4B looped-active) multimodal reasoning & agentic MoE with embedded DSpark drafter and 1..64 concurrent slots",
+        "license": "Thinking Machines Inkling-2-Mini: https://huggingface.co/thinkingmachines/Inkling-2-Mini",
+        "models": {b: {"about": inkling_family.BUILD_ABOUT[b], "ram_gb": int(-(-inkling_fit.BUILDS[b]["footprint_gb"] // 1))} for b in inkling_fit.ORDER[::-1]},
+    }
+}
+# The family's other source: Thinking Machines' checkpoint as published (safetensors, pinned revision), run by its own engine program strata-ink2
+# (compiled here for the card; NVIDIA and AMD cards on Linux, ink2_offered) and installed by install_ink2: `--family inkling-2-mini --model official`
+# or `--family inkling2`, or the last line of install_inkling2's menu.  Not one of INKLING_FAMILIES' "models": that table also feeds the catalog
+# (tools/strata_mcp.py, strata launch), which sizes every entry as an SQ build (inkling_fit.BUILDS).
+# The files, sizes, memory figures and the rule for the engine's arguments are strata_control/ink2_family.py.
+# CBA: strata launch (strata_cli/launch) and its agent harness still take every inkling-2-mini model for strata-inkling (thinking off,
+# --parallel, the Vision shard); the official source is set up with ./setup.sh.  Upgrade path: route those by the config's exe/arch.
+from strata_control import ink2_family  # noqa: E402
+INK2_ABOUT = f"the official checkpoint as published (safetensors, a {ink2_family.DOWNLOAD_GB:.1f} GB download), run by strata-ink2"
+HF_REVISIONS[ink2_family.REPO] = ink2_family.REVISION
+
+# Inkling-2-Mini custom/community local-file & Hugging Face import sources (official HF safetensors + Unsloth GGUFs).
+# Native `.strata` v1.1 (SQ-20, SQ-15, SQ-10 + Vision) remains the flagship recommended default; `strata-inkling` also
+# loads official `thinkingmachines/Inkling-2-Mini` safetensors (zero requantization) and community `.gguf` files directly.
+INKLING_COMMUNITY_SOURCES = {
+    "safetensors": {
+        "title": "Inkling-2-Mini (Official HF safetensors)",
+        "repo": "thinkingmachines/Inkling-2-Mini",
+        "format": "safetensors",
+        "files": ("model-00001-of-00001.safetensors", "model.safetensors.index.json", "config.json",
+                  "tokenizer.json", "chat_template.jinja"),
+        "dspark": "mtp.safetensors",
+        "arch": ink2_family.ARCH,                      # this source runs strata-ink2 (install_ink2), not strata-inkling
+        "exe": ink2_family.EXE,
+        "model": ink2_family.MODEL,                    # setup.sh --family inkling-2-mini --model official
+        "recommended_default": False,
+    },
+    "gguf": {
+        "title": "Inkling-2-Mini (Community / Unsloth GGUF)",
+        "repo": "unsloth/Inkling-2-Mini-GGUF",
+        "format": "gguf",
+        "arch": "inkling2_loop",
+        "exe": "component:strata-inkling",
+        "recommended_default": False,
+        "models": {
+            "UD-Q4_K_XL": {"file": "Inkling-2-Mini-UD-Q4_K_XL.gguf", "ram_gb": 24,
+                           "about": "NVFP4 (L0..19) + Q8_0 (L20..23) Unsloth Dynamic GGUF"},
+            "UD-IQ4_XS": {"file": "Inkling-2-Mini-UD-IQ4_XS.gguf", "ram_gb": 20,
+                          "about": "IQ4_XS Unsloth Dynamic GGUF"},
+            "UD-IQ3_XXS": {"file": "Inkling-2-Mini-UD-IQ3_XXS.gguf", "ram_gb": 16,
+                           "about": "Compact IQ3_XXS Unsloth Dynamic GGUF"},
+            "UD-Q8_K_XL": {"file": "Inkling-2-Mini-UD-Q8_K_XL.gguf", "ram_gb": 32,
+                           "about": "High-precision Q8_K_XL Unsloth Dynamic GGUF"},
+        },
+        "sha256": {
+            "Inkling-2-Mini-UD-Q4_K_XL.gguf": (
+                17629759456, "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15"
+            ),
+        },
+        "dspark": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "mmproj": "mmproj-BF16.gguf",
+    },
+}
+
+
+def detect_inkling_source_format(path: str | os.PathLike) -> str | None:
+    """Detect whether `path` is a `.strata`, official HF `safetensors`, or `.gguf` Inkling-2-Mini source."""
+    p = Path(path)
+    if p.is_dir():
+        if (p / "model.safetensors.index.json").is_file() or (p / "model-00001-of-00001.safetensors").is_file():
+            return "safetensors"
+        if any(f.suffix.lower() == ".safetensors" and f.name != "mtp.safetensors" for f in p.iterdir() if f.is_file()):
+            return "safetensors"
+        return None
+    if not p.is_file():
+        return None
+    low = p.name.lower()
+    if low.endswith(".strata"):
+        return "strata"
+    if low.endswith(".safetensors") or low == "model.safetensors.index.json":
+        return "safetensors"
+    if low.endswith(".gguf"):
+        try:
+            with p.open("rb") as fh:
+                if fh.read(4) == b"GGUF":
+                    return "gguf"
+        except OSError:
+            pass
+    return None
+
+
+def build_inkling_import_args(
+    model_path: str | os.PathLike,
+    *,
+    max_context: int = 32768,
+    parallel: int = 1,
+    gpus: int = 1,
+    ep_split: float | None = None,
+    kv: str | None = None,
+    vram_reserve_mib: int | None = None,
+    cpu_threads: int | None = None,
+    dspark_path: str | os.PathLike | None = None,
+    vision_path: str | os.PathLike | None = None,
+) -> list[str]:
+    """Build unified `strata-inkling` engine args for `.strata` (default), official `safetensors`, or `.gguf`."""
+    args = ["--native", str(model_path), "--max-context", str(max_context)]
+    if parallel > 1:
+        args += ["--parallel", str(parallel)]
+    if gpus > 1:
+        args += ["--gpus", str(gpus)]
+        if ep_split is not None:
+            args += ["--ep-split", f"{ep_split:.3f}"]
+    if kv:
+        args += ["--kv", str(kv)]
+    if vram_reserve_mib is not None and vram_reserve_mib >= 0:
+        args += ["--vram-reserve-mib", str(vram_reserve_mib)]
+    if cpu_threads is not None and cpu_threads > 0:
+        args += ["--cpu-threads", str(cpu_threads)]
+    if dspark_path:
+        args += ["--dspark", str(dspark_path)]
+    if vision_path:
+        args += ["--vision", str(vision_path)]
+    return args
+
+
 # Every model file Strata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
 # download when the server's size is not the pinned one.  The files are fetched from the commits in HF_REVISIONS.
@@ -821,6 +956,7 @@ REPO_PINS = {
     UNSLOTH_REPO: {**UNSLOTH_V31_SHARDS, **UNSLOTH_SHARDS, **UNSLOTH_IQ4_XS_SHARDS, **UNSLOTH_BIG_SHARDS},
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": QWEN36_FILES,
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": GYRO_FILES,
+    ink2_family.REPO: ink2_family.FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
 REV_PINS = {(UNSLOTH_REPO, UNSLOTH_V31_REVISION): {**UNSLOTH_V31_SHARDS, **UNSLOTH_Q4_V31_SHARDS}}
@@ -979,6 +1115,14 @@ def _urlopen(req, timeout=None):
     (strata_control/acquisition.py), only an explicit setup, update or install does."""
     acquisition.require("a download")
     try:
+        from strata_control import transfer as _tr
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        auth = _tr.hf_auth_headers(url)
+        if auth and isinstance(req, urllib.request.Request) and not req.has_header("Authorization"):
+            req.add_unredirected_header("Authorization", auth["Authorization"])
+    except Exception:                                  # noqa: BLE001 - optional HF_TOKEN helper never breaks a public download
+        pass
+    try:
         # strata_control/netpolicy.py: `timeout` bounds the connection phase (lookup, connect, TLS, the answer's headers); a read after
         # the answer that gets no byte for netpolicy.STALL_S ends the connection
         return netpolicy.urlopen(req, timeout=timeout)
@@ -1005,10 +1149,11 @@ def net_fail(e: "netpolicy.NetFailure", url: str, what=None):
 def run(cmd, cwd=None, env=None, check=True, quiet=False):
     """An install, build or preparation step (pip, cmake, a package manager, tools/*.py): never part of a start."""
     acquisition.require("an install or build step (" + Path(str(cmd[0])).name + ")")
-    if CONTROL:                                        # the app: only this Python running a bundled tool
+    if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling --export-tokenizer)
         argv = [str(c) for c in cmd]
-        if len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or \
-                Path(argv[1]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve()):
+        hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe") and argv[1] == "--export-tokenizer"
+        if not hy4_tok and (len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or
+                Path(argv[1]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
             raise acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools; "
                                                  + " ".join(argv[:2]))
     say("  > " + " ".join(str(c) for c in cmd))
@@ -2500,7 +2645,8 @@ def find_vcvars(cuda_v=None):
     return v if v and v.exists() else None
 
 
-CMAKE_MIN = (3, 24)                    # CMakeLists.txt: cmake_minimum_required(VERSION 3.24)
+CMAKE_MIN = (3, 25, 2)                 # CMakeLists.txt says 3.24, but the engine's CUDA20 targets configure with nvcc 13 from CMake 3.25.2 on
+                                       # (3.24.3 and Debian 12's 3.25.1: "does not support the language dialect CUDA20")
 
 
 def _tool_version(path, name):
@@ -2532,7 +2678,7 @@ def find_tool(name):
         runs, version = _tool_version(c, name)
         if not runs:
             continue
-        if name == "cmake" and version and version[:2] < CMAKE_MIN:
+        if name == "cmake" and version and version[:3] < CMAKE_MIN:
             older = older or c
             continue
         return c
@@ -4252,16 +4398,12 @@ ROCM_FAMILY_PINS = {"gfx103X-all": "7.13.0a20260515",    # #1103: 7.13.0a2026051
 ROCM_VERSION_OVERRIDE = os.environ.get("STRATA_ROCM_VERSION") or None
 ROCM_VERSION = ROCM_VERSION_OVERRIDE or ROCM_VERSION_DEFAULT   # kept for callers that read one version
 ROCM_SYSTEM_MIN = (7, 0)       # an older system ROCm is passed over for the wheels (gfx1201 needs ROCm 6.4 or newer)
-# STRATA_EXPERIMENTAL_GFX1103=1 (opt-in, unsupported): the Radeon 780M / 760M / 740M iGPU (Ryzen 7040 / 8040, gfx1103) is taken
-# as a unified-memory AMD card like Strix Halo, with the native dot4 and gfx11 WMMA kernels, the gfx1103 exact speed switches
-# and a hipBLASLt table when one matches (measured on one machine: Ryzen 7 8745HS).  Unset: unchanged.
-GFX1103_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1103") == "1"
-# STRATA_EXPERIMENTAL_GFX1150=1 (opt-in, unvalidated): the Radeon 890M / 880M iGPU (Ryzen AI 300, Strix Point, gfx1150)
-# is taken as a unified-memory AMD card like Strix Halo.  The engine builds and runs for gfx1150 from 0.1.40.2 (#1217;
-# tools/hip/gfx1150-hipblaslt-100401.txt is calibrated on it), but no release ships a ready-made Windows engine for it:
-# build one with `STRATA_HIP_ARCHS=gfx1150 tools\hip\build_windows.bat` and start setup with `--prebuilt dist\`.
-# Unset: unchanged.
-GFX1150_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1150") == "1"
+# Radeon 780M / 760M / 740M iGPU (Ryzen 7040 / 8040, Phoenix / Hawk Point, gfx1103): first-class UMA AMD GPU by default
+# (STRATA_EXPERIMENTAL_GFX1103=0 disables). Uses native dot4 + Wave32 WMMA + coherent UMA GTT allocation + <=1.0s guards.
+GFX1103_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1103", "1") != "0"
+# Radeon 890M / 880M iGPU (Ryzen AI 300, Strix Point, gfx1150): first-class UMA AMD GPU by default
+# (STRATA_EXPERIMENTAL_GFX1150=0 disables). Uses Wave32 WMMA + coherent UMA GTT allocation + gfx1150 hipBLASLt table.
+GFX1150_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1150", "1") != "0"
 # The Instinct MI50 / MI60 / Radeon VII (gfx906) also runs, from a source build on a system ROCm 6.x (the last line
 # with gfx906 libraries; AMD's wheels hold 7.x families only): setup lists the card but does not drive that build
 # (docs/AMD_HIP.md, the gfx906 section).
@@ -6460,7 +6602,7 @@ def tool_usable(name):
         return False
     if name == "cmake":
         runs, version = _tool_version(found, name)
-        return runs and (not version or version[:2] >= CMAKE_MIN)
+        return runs and (not version or version[:3] >= CMAKE_MIN)
     return True
 
 
@@ -7298,7 +7440,7 @@ def write_config(path: Path, cfg: dict):
 # "args_written" (strata_control/user_args.py) is setup's own; "user_args" is not in SETUP_KEYS on purpose: carry_over keeps it,
 # then applies the person's options over the generated ones
 SETUP_KEYS = frozenset({"exe", "args", "cwd", "tokenizer", "model_name", "log", "lib_dirs", "port", "backend", "env",
-                        "gpu", "gpus_asked", "gpus_by", "layer_split", "host", "api_key", "draft_vocab", "vision", "args_written", "ui_budget_work_gib"})
+                        "gpu", "gpus_asked", "gpus_by", "layer_split", "host", "api_key", "draft_vocab", "vision", "args_written", "ui_budget_work_gib", "shape_title"})
 SETUP_ENV = frozenset({"STRATA_HIPBLASLT_TUNING", "STRATA_ROCBLAS_TUNING", "STRATA_RESIDENT_PIN", "STRATA_NO_ARENA_THP", "STRATA_MMQ_KQ", "STRATA_HC_Q8",
                        "STRATA_ROUTE_TAIL_SKIP"}) | frozenset(GFX1103_SWITCHES) | frozenset(GFX1150_SWITCHES)   # the "env" entries setup writes (the gfx1103 switches are setup's too: a re-run refreshes them, they do not linger)
 # 0.1.44 added these three, written for Unsloth's files only (unsloth_default_env).  In any other model's config they are the
@@ -7550,15 +7692,19 @@ def choices_from_config(cfg_path: Path) -> dict:
     """The setup answers a config was written with (family, size, context, KV, images, projection, network)."""
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     tag = cfg_path.stem[len("strata-"):]
-    own = next((f for f, d in OWN_PATH_FAMILIES.items() if tag.startswith(d["tag"])), None)
-    if own is not None:                                # Qwen3.6: its own sizes; no KV / images / projection settings
-        d = OWN_PATH_FAMILIES[own]
+    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES}
+    own = next((f for f, d in special_fams.items() if tag.startswith(d["tag"])), None)
+    if own is not None:                                # Qwen3.6 / Hy4-Flash / Inkling-2-Mini: own sizes; no Flash-Next KV / projection settings
+        d = special_fams[own]
         size = next((m for m in d["models"] if m.lower() == tag[len(d["tag"]):].lower()), None)
+        if own == inkling_family.FAMILY and tag[len(d["tag"]):].lower() == ink2_family.MODEL:
+            size = ink2_family.MODEL                    # the official checkpoint's config (install_ink2)
         a = cfg.get("args", [])
         ctx = a[a.index("--max-context") + 1] if "--max-context" in a and a.index("--max-context") + 1 < len(a) else None
         vis = cfg.get("vision")
         return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
-                "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none", "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
+                "vision": ("yes" if "--vision" in a else "none") if (d.get("hy4") or d.get("inkling")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
+                "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
                 "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None}
     family = next((f for f, d in FAMILIES.items() if d["tag"] and tag.startswith(d["tag"])), "qwen")
@@ -7585,12 +7731,13 @@ def choices_from_config(cfg_path: Path) -> dict:
 
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
+    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES)
     if not (model or family):
-        return [c for c in have if choices_from_config(c)["family"] not in OWN_PATH_FAMILIES]
+        return [c for c in have if choices_from_config(c)["family"] not in skip]
     out = []
     for c in have:
         ch = choices_from_config(c)
-        if ch["family"] in OWN_PATH_FAMILIES:            # the tuning measures Flash-Next's engine settings
+        if ch["family"] in skip:                         # the tuning measures Flash-Next's engine settings
             continue
         if (not model or ch["model"] == model) and (not family or ch["family"] == family):
             out.append(c)
@@ -8430,7 +8577,13 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
     say("  " + "-" * 100)
     size = f'about {gb:.0f} GB' if gb >= 1 else '34-55 GB'
     a_ = cfg["args"]
-    if "--mmap-experts" in a_ and "--resident-budget-gib" not in a_ and "--resident-experts" not in a_:
+    if cfg.get("arch") == ink2_family.ARCH:            # Inkling-2-Mini: its own figures (strata_control/ink2_family.py)
+        say(f"  Starting {cfg.get('model_name', 'the model')}: " + (
+            f"it keeps the experts the card does not hold in RAM (about {ink2_family.OFFLOAD_RAM_GIB:.1f} GiB, locked for the GPU)"
+            + (f", and {a_[a_.index('--conversation-cache-mib') + 1]} MiB for its conversation cache." if "--conversation-cache-mib" in a_[:-1] else ".")
+            if "--vram-reserve-mib" in a_ else
+            f"it loads its {ink2_family.FILES['model-00001-of-00001.safetensors'][0] / 1e9:.0f} GB onto the graphics card."))
+    elif "--mmap-experts" in a_ and "--resident-budget-gib" not in a_ and "--resident-experts" not in a_:
         # #505: the mapped low-RAM mode loads nothing into RAM up front (the server's narrator says the same)
         say(f"  Starting {cfg.get('model_name', 'the model')}: it maps {size} of experts from the model files (the OS "
             "file cache reads them).")
@@ -9561,8 +9714,8 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         download(fam["hf"] + gguf.name, gguf)
     verify_sha256(gguf, *fam["sha256"][published], own=bool(a.gguf_dir))
     ok(f"model file: {gguf}")
-    mmproj = folder / fam["mmproj"]
-    if vision != "none":                               # the image encoder: Unsloth's mmproj, pinned, size + SHA-256 checked
+    if vision != "none" and fam.get("mmproj"):         # the image encoder: Unsloth's mmproj, pinned, size + SHA-256 checked
+        mmproj = folder / fam["mmproj"]
         if not a.gguf_dir and not have(mmproj) and not mmproj.with_name(mmproj.name + ".part").exists():
             # another size of this model has it already (the same file, kept beside each size): linked here, not fetched again
             if share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
@@ -9646,6 +9799,797 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     if par is None and not par_said:                   # the opt-in, said once (nothing changes)
         for line in own_path_parallel_note(None, fam, model, vram_gb, ctx):
             say("  " + line)
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
+
+
+def hy4_folder(a) -> Path:
+    """Where the Hy4-Flash files live: --gguf-dir (the person's own folder with the files), else <models>/hy4-flash (every build and the Engram shard they share are in it)."""
+    if getattr(a, "gguf_dir", None):
+        return Path(a.gguf_dir)
+    return Path(getattr(a, "models_dir", None) or (home() / "models")) / hy4_family.FAMILY
+
+
+def hy4_offered(a=None) -> bool:
+    """Is Hy4-Flash in the menu: a download source is configured (strata_control/hy4_family.py sources), or its files are already in the model folder.  The engine package is
+    fetched when the model is chosen (the signed feed); with no source and no file there is nothing to offer yet (the owner decides where the files are published)."""
+    try:
+        if hy4_family.sources():
+            return True
+        return bool(a is not None and hy4_family.local_files(hy4_folder(a)))
+    except Exception:                                  # noqa: BLE001 - the menu never fails on this
+        return False
+
+
+def hy4_pc(gpu, ram) -> tuple:
+    """(vram_gib or None, ram_gib, unified) of this PC for strata_control/hy4_fit.py: an APU / unified-memory PC has one pool (what the GPU can map), a card has its VRAM."""
+    g = gpu or {}
+    if g.get("unified_gb"):
+        return None, float(g["unified_gb"]), True
+    if g.get("uma"):
+        return None, float(g.get("vram_gb") or ram) / hy4_fit.GIB_TO_GB, True
+    return float(g.get("vram_gb") or 0.0), float(ram), False
+
+
+def hy4_menu_lines(vram_gib, ram_gib, unified, ctx=None, vision=hy4_family.DEFAULT_VISION) -> list:
+    """One line per build for the size menu, best first, with the fit words (at this context, with the image reader's memory when images are on) and the recommended mark."""
+    rec = hy4_fit.recommend(vram_gib, ram_gib, unified, ctx, vision)["build"]
+    words = {"ram_vram_zero_ssd": "fits in memory", "near_resident_ssd": "fits, a few experts are read from the SSD", "cross_tier_ssd": "streams experts from the SSD: much slower"}
+    out = []
+    for r in hy4_fit.rows(vram_gib, ram_gib, unified, ctx, vision):
+        out.append((r["build"], f"{r['build']:7s} {hy4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {words[r['mode']]}"
+                    + ("   (recommended)" if r["build"] == rec else "")))
+    return out
+
+
+def hy4_have(a, dst: Path) -> bool:
+    if not dst.is_file():
+        return False
+    if done(dst) or bool(getattr(a, "gguf_dir", None)):
+        return True
+    pin = hy4_family.FILES.get(dst.name)
+    return bool(pin and dst.stat().st_size == pin[0] and not dst.with_name(dst.name + ".part").exists())
+
+
+def hy4_verify(dst: Path, name: str, own: bool) -> None:
+    size, sha = hy4_family.FILES[name]
+    if sha:
+        verify_sha256(dst, size, sha, own=own)
+        return
+    got = dst.stat().st_size if dst.exists() else -1
+    if got != size:
+        fail(f"{name} is {got:,} bytes, not the {size:,} this Strata expects", "download it again (the file there may have changed)")
+    if not done(dst):
+        mark(dst)
+    warn(f"{name}: checked by its size only (its SHA-256 is not published yet)")
+
+
+def hy4_fetch(a, name: str, folder: Path, own: bool) -> Path:
+    """One Hy4-Flash file in `folder`, whole and checked: already there, or downloaded from the configured sources in order (a source that fails is left for the next one; parts of a
+    file are fetched one at a time and joined as they come, so the disk holds the file plus one part)."""
+    dst = folder / name
+    if hy4_have(a, dst):
+        ok(f"{name} already downloaded")
+        hy4_verify(dst, name, own)
+        return dst
+    if own:
+        fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
+    srcs = hy4_family.sources()
+    if not srcs:
+        fail(f"no download source for {name} is configured", f"put the file in {folder} (or set STRATA_HY4_SOURCE to a base URL that holds it) and run this again")
+    last = None
+    for i, src in enumerate(srcs):
+        urls = hy4_family.urls_for(name, src)
+        if not urls:
+            continue
+        try:
+            if len(urls) == 1:
+                download(urls[0], dst, name)
+            else:
+                parts = []
+                for j, u in enumerate(urls, 1):
+                    p = folder / f"{name}.part-{j:02d}"
+                    download(u, p, f"{name} (part {j} of {len(urls)})")
+                    parts.append(p)
+                say(f"  joining {len(parts)} parts of {name} ...")
+                hy4_family.join_parts(parts, dst)
+                mark(dst)
+            hy4_verify(dst, name, own)
+            return dst
+        except SystemExit as e:                        # fail() ended this source: the next one gets its turn
+            last = e
+            if i + 1 >= len(srcs):
+                raise
+            warn(f"{name}: that source did not work; trying the next one")
+    if last is not None:
+        raise last
+    fail(f"no source lists {name}")
+
+
+def hy4_tokenizer_dir(model: Path, out: Path, engine: Path | None) -> Path | None:
+    """The tokenizer directory serve reads, from the model file: Python reads Section 0 itself when it has a zstd module, else the engine exports it (`strata-hy4
+    --export-tokenizer`).  None when neither can (no engine yet and no zstd): the person is told to run this again once the engine is installed."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hy4_tokenizer
+    if (out / "vocab.json").is_file() and (out / "chat_template.jinja").is_file():
+        return out
+    try:
+        hy4_tokenizer.convert_manifest(hy4_tokenizer.read_manifest(model), out)
+        return out
+    except RuntimeError:                               # no zstd in this Python
+        pass
+    if engine is not None and Path(engine).is_file():
+        raw = out.with_name(out.name + "-export")
+        raw.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        var = "PATH" if WIN else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+        eng_dir = str(Path(engine).resolve().parent)
+        env[var] = os.pathsep.join([eng_dir, env[var]]) if env.get(var) else eng_dir
+        run([str(engine), "--export-tokenizer", str(model), str(raw)], env=env)
+        hy4_tokenizer.convert_files(raw / "tokenizer.hf.json", raw / "chat_template.jinja", out)
+        return out
+    return None
+
+
+def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for Tencent Hy4-Flash (HY4_FAMILIES): the build (recommended by strata_control/hy4_fit.py for this PC's RAM and card, any build can be chosen), the context, the
+    engine program strata-hy4 (its own component, fetched through the signed feed like a model shape's), the build's file and the Engram shard every build shares (pinned sizes
+    and SHA-256, from the configured sources or already in the folder), the tokenizer from the model file, the config and the start script.  The engine places the experts itself
+    (the numbers written into the config are the rank-cut plan of hy4_fit), so there is no pack, profile, drafter or RAM budget to choose."""
+    fam = HY4_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    ok(f"model: {fam['title']}")
+    say(f"  Its license: {fam['license']}")
+    if multi:
+        warn(f"{fam['title']} runs on one GPU so far: using GPU {gpu.get('index', 0)} ({gpu_name(gpu)}) only")
+    names = list(fam["models"])
+    if a.model and a.model not in names:
+        fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
+    vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
+    vision = a.vision not in ("no", "none")            # images are on by default (owner, 2026-11-19): the Vision shard is in the download set; --vision no leaves it out
+    want_ctx = a.context or hy4_family.DEFAULT_CONTEXT
+    lines = hy4_menu_lines(vram_gib, ram_gib, unified, want_ctx, vision)
+    rec = hy4_fit.recommend(vram_gib, ram_gib, unified, want_ctx, vision)
+    say()
+    order = [b for b, _ in lines]
+    for i, (b, text) in enumerate(lines, 1):
+        say(f"  {i}) {text}")
+    if not a.model:
+        say(f"  Every build also needs the Engram file ({hy4_fit.ENGRAM_GB:.0f} GB, read from the SSD while it answers, shared by all builds, downloaded once).")
+    model = a.model or order[int(ask("Which size?", [str(i) for i in range(1, len(order) + 1)], str(order.index(rec["build"]) + 1), a.yes)) - 1]
+    ok(f"size: {model}")
+    tag = fam["tag"] + model
+    ctx = a.context or hy4_family.DEFAULT_CONTEXT       # 128K on every card (owner, 2026-11-19: "people can change whenever they want themselves"); no card-size special case
+    if not a.context:
+        ctxs = hy4_family.CONTEXTS
+        say()
+        say("  Context length = how much text the model can see at once (128K by default; a longer context takes more memory for its cache).")
+        for i, c in enumerate(ctxs, 1):
+            say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == hy4_family.DEFAULT_CONTEXT else ""))
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(hy4_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
+    placed =hy4_fit.place(model, vram_gib, ram_gib, unified, ctx, vision)
+    mode = hy4_fit.mode(placed["ssd_gb"])
+    if mode == "cross_tier_ssd":
+        warn(f"{model} does not fit this PC's memory: about {placed['ssd_gb']:.0f} GB of its experts are read from the SSD while it answers, so it is much slower "
+             f"({hy4_fit.recommend(vram_gib, ram_gib, unified, ctx, vision)['build']} fits better)")
+    ok(f"context: {ctx} tokens")
+    ok("images: " + ("on (the Vision file is downloaded; the engine reads pictures once it supports them)" if vision else "off"))
+    if a.rope_scaling or a.rope_scale or a.kv or a.resident_budget_gib is not None or a.low_ram not in (None, "auto"):
+        warn(f"--rope-scaling / --kv / --resident-budget-gib / --low-ram are Flash-Next settings: {fam['title']} does not use them")
+    folder = hy4_folder(a)
+    own = bool(getattr(a, "gguf_dir", None))
+    files = hy4_family.files_of(model, vision)
+    left = 0.0
+    for n in files:
+        p = folder / n
+        if not hy4_have(a, p):
+            part = p.with_name(p.name + ".part")
+            left += (hy4_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    if left and free_gb(folder) < left:
+        fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free_gb(folder):.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
+    if left and free_gb(folder) < left + 1:
+        warn(f"little free disk space in {folder}: {free_gb(folder):.1f} GB free for about {left:.1f} GB. Setup goes on and should fit")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the Hy4-Flash engine")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = hy4_family.SHAPE, fam["title"]
+    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    engine_program = None
+    if meta.get("component") == "missing":
+        pass                                           # no engine yet: the model downloads now, the engine is looked up when it loads (set up again to finish the tokenizer)
+    else:
+        engine_program = Path(eng) / hy4_family.EXE
+        ok(f"engine: {engine_program}")
+
+    step(5, f"downloading {fam['title']} {model}")
+    paths = {n: hy4_fetch(a, n, folder, own) for n in files}
+    ok(f"model file: {paths[files[0]]}")
+    engram = paths[hy4_family.ENGRAM_FILE] if hy4_family.ENGRAM_FILE in paths else folder / hy4_family.ENGRAM_FILE
+    ok(f"Engram file: {engram}")
+
+    step(6, "preparing the model for Strata")
+    data, _ = data_folder_for(a)
+    tokdir = hy4_tokenizer_dir(paths[files[0]], data / "packs" / tag.lower() / "tokenizer", engine_program)
+    if tokdir is None:
+        warn("the tokenizer is read from the model file by the engine, which is not installed yet: run this again once it is (nothing is downloaded twice)")
+        tokdir = data / "packs" / tag.lower() / "tokenizer"
+    else:
+        ok(f"tokenizer: {tokdir}")
+
+    step(7, "writing the start script")
+    args = ["--native", str(paths[files[0]]), "--engram", str(engram), "--max-context", str(ctx)]
+    if vision:                                         # the Vision shard: the engine reads pictures with it once it supports them (serve leaves the option out until the engine says images=1)
+        args += ["--vision", str(paths[hy4_family.VISION_FILE])]
+    if not unified:                                    # a card: the rank-cut plan (hy4_fit) as the engine's caps; one pool: the engine puts everything in it
+        args += ["--vram-experts-gb", f"{placed['vram_gb']:.2f}", "--ram-experts-gb", f"{placed['ram_gb']:.2f}"]
+    cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": f"{fam['name']}-{model.lower()}", "arch": fam["arch"],
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": hy4_family.DEFAULT_DRAFTER}
+    if hip:
+        cfg["backend"] = "hip"
+    elif sys.platform == "darwin":
+        cfg["backend"] = "metal"
+    if gpu.get("count", 1) > 1 or a.gpu is not None:
+        cfg["gpu"] = gpu["index"]
+        cfg["gpus_asked"] = True
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
+
+
+INK2_SOURCES = ("CMakeLists.txt", "cmake", "include", "src/inkling2", "src/image/vae")
+INK2_HIP_ARCHS = tuple(a for a in AMD_ARCHS if a.startswith(("gfx10", "gfx11", "gfx12")))
+
+
+def gpu_used_mib(g) -> float:
+    """The VRAM in use on this NVIDIA card now (nvidia-smi memory.used, MiB); 0 when it does not say."""
+    text = out(["nvidia-smi", "-i", str(g.get("index", 0)), "--query-gpu=memory.used", "--format=csv,noheader,nounits"]).strip()
+    try:
+        return float(text.splitlines()[0])
+    except (ValueError, IndexError):
+        return 0.0
+
+
+def ink2_offered(hip: bool) -> bool:
+    """Is Inkling-2-Mini offered: an NVIDIA (CUDA) or AMD (ROCm/HIP) card on Linux (strata-ink2 uses POSIX calls), outside the app (which compiles
+    nothing: no ready-made engine carries strata-ink2)."""
+    return sys.platform.startswith("linux") and not CONTROL
+
+
+def ink2_cpu_threads() -> int:
+    """strata-ink2's --cpu-threads: threads PER NUMA node.  The engine pins them to that node's physical cores (node 0 less the engine's own
+    thread) and keeps each expert's RAM on one node, so a thread reads only its own node's memory.  The count follows the Strata engine's rule for
+    its CPU expert pool (plan_pool_workers): one socket's physical cores less the engine's thread, one fewer on a big CPU (22 of 24 per socket was
+    measured on a 2 x 24-core Xeon), the performance cores and half the efficiency cores on a hybrid CPU.  CBA: per socket, not per NUMA node; the
+    engine caps it at each node's cores, so a CPU with several nodes per socket gets fewer threads than it could use"""
+    logical, cores = cpu_core_layout()
+    return plan_pool_workers(logical, cores, hybrid=cpu_cores())
+
+
+def ink2_build(gpu, yes, hip=False, amd=None) -> tuple[Path, list]:
+    """strata-ink2 compiled for this card, in its own build folder (build-ink2 for CUDA, build-ink2-hip for ROCm/HIP) and copied into engine/ with
+    its own stamp: the ready-made engines do not carry it.  Compiled again when its sources, backend or the card's generation change.  Returns
+    (the program, the GPU runtime library folders it runs with)."""
+    eng = engine_dir(13)
+    eng.mkdir(exist_ok=True)
+    exe = eng / ink2_family.EXE
+    stamp = eng / (ink2_family.EXE + ".json")
+    try:
+        meta = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    src = source_hash(INK2_SOURCES)
+    if hip:
+        raw_archs = gpu.get("archs") or (
+            [gpu["arch"]] if gpu.get("arch") else
+            [amd["arch"]] if isinstance(amd, dict) and amd.get("arch") else
+            [g["arch"] for g in (amd or []) if isinstance(g, dict) and g.get("arch")]
+        )
+        archs = sorted({a.split(":")[0] for a in arch_names(raw_archs)})
+        if exe.is_file() and meta.get("backend") == "hip" and meta.get("src") == src and set(archs) <= set(arch_names(meta.get("archs"))):
+            ok(f"engine: {exe} (already compiled for this PC)")
+            return exe, meta.get("lib_dirs") or []
+        if not (shutil.which("c++") or shutil.which("g++")) or not shutil.which("git"):
+            fail("a C++ compiler and git are needed to compile the AMD engine",
+                 "Ubuntu/Debian: sudo apt install build-essential git   Fedora: sudo dnf install gcc-c++ git")
+        root, dirs = rocm_root(archs)
+        libs = [str(Path(d).parent) for d in dirs[1:]]
+        bitcode = next((p for p in (root / "lib" / "llvm" / "amdgcn" / "bitcode", root / "amdgcn" / "bitcode") if p.is_dir()),
+                       root / "amdgcn" / "bitcode")
+        os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root),
+                           "HIP_PATH": str(root)})
+        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
+        os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
+        bdir = ROOT / "build-ink2-hip"
+        say("  Compiling the Inkling-2-Mini engine (strata-ink2) for " + ", ".join(archs) + " (a few minutes, once) ...")
+        cmake_build(engine_src(), bdir, ink2_family.EXE,
+                    ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+                     "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
+                     f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+                     "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
+                     f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}"],
+                    None, "")
+        shutil.copy2(bdir / ink2_family.EXE, exe)
+        stamp.write_text(json.dumps({"backend": "hip", "archs": archs, "src": src, "lib_dirs": dirs}, indent=1), encoding="utf-8")
+        ok(f"engine compiled: {exe}")
+        return exe, dirs
+    archs = sorted({int(x) for x in gpu.get("archs", [gpu["arch"]])})
+    prev_archs = meta.get("archs") or [] if meta.get("backend", "cuda") == "cuda" else []
+    if exe.is_file() and meta.get("backend", "cuda") == "cuda" and meta.get("src") == src and set(archs) <= set(prev_archs):
+        ok(f"engine: {exe} (already compiled for this PC)")
+        return exe, meta.get("cuda_dirs") or []
+    archs = sorted(set(archs) | set(prev_archs))
+    nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": 13}, yes)
+    bdir = ROOT / "build-ink2"
+    say("  Compiling the Inkling-2-Mini engine (strata-ink2) for " + ", ".join(f"sm_{x}" for x in archs) + " (a few minutes, once) ...")
+    cmake_build(engine_src(), bdir, ink2_family.EXE,
+                ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_BUILD_TESTS=OFF", f"-DCMAKE_CUDA_ARCHITECTURES={';'.join(str(x) for x in archs)}",
+                 f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), *host_compiler_defs(True)],
+                vcvars, "build-ink2.bat")
+    shutil.copy2(bdir / ink2_family.EXE, exe)
+    bindir = Path(nvcc).parent                            # the toolkit's own libraries (cuBLAS, the runtime), as build_engine keeps them
+    dirs = [str(d) for d in (bindir, bindir.parent / "lib64") if d.is_dir()]
+    stamp.write_text(json.dumps({"backend": "cuda", "src": src, "archs": archs, "cuda_dirs": dirs}, indent=1), encoding="utf-8")
+    ok(f"engine compiled: {exe}")
+    return exe, dirs
+
+
+def ink2_tokenizer(model_dir: Path, pack: Path) -> Path:
+    """The tokenizer directory serve reads, from the checkpoint's tokenizer.json and chat_template.jinja (the o200k split rule; the end of a
+    reply is generation_config.json's eos_token_id)."""
+    tok = pack / "tokenizer"
+    if (tok / "vocab.json").is_file() and (tok / "chat_template.jinja").is_file():
+        return tok
+    sys.path.insert(0, str(ROOT / "tools"))
+    import strata_tokenizer
+    eos = json.loads((model_dir / "generation_config.json").read_text(encoding="utf-8"))["eos_token_id"]
+    strata_tokenizer.extract_hf(model_dir, pack, ink2_family.PRE_TOKENIZER, {"eos": int(eos)})
+    return tok
+
+
+def install_ink2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for the official checkpoint of Inkling-2-Mini (--model ink2_family.MODEL of the Inkling family; install_inkling2 hands it
+    over): the context, the engine program strata-ink2 (compiled here), the checkpoint's files (pinned revision, size and SHA-256), the
+    tokenizer from its tokenizer.json, the config and the start script.  The engine's arguments come from the card (strata_control/ink2_family.py
+    engine_args): every expert on it with the draft layer when they fit, else the expert offload, the card holding the most used experts and the
+    CPU computing the others."""
+    F = ink2_family
+    fam = INKLING_FAMILIES[family]
+    if not ink2_offered(hip):
+        fail(f"{fam['title']} runs on NVIDIA or AMD cards on Linux only so far: its engine (strata-ink2) is compiled on this PC"
+             + (" (the app compiles no engine)" if CONTROL else ""),
+             "choose another model, or set it up from a Linux checkout (./setup.sh) with an NVIDIA or AMD card")
+    if hip:
+        arch = str(gpu.get("arch") or "")
+        if not any(gfx_arch_is(arch, a) for a in INK2_HIP_ARCHS):
+            fail(f"{fam['title']} on AMD needs a wave32 RDNA GPU ({', '.join(INK2_HIP_ARCHS)}); this one is {arch or 'unknown'}",
+                 "choose another model for this card")
+    elif cuda_tk == 12 or int(gpu.get("arch") or 0) < CUDA13_MIN_ARCH:
+        fail(f"{fam['title']} needs an NVIDIA card from the RTX 20 series (sm_75) or newer; this one is sm_{gpu.get('arch')}",
+             "choose another model for this card")
+    if multi:
+        warn(f"{fam['title']} runs on one GPU: using GPU {gpu.get('index', 0)} ({gpu_name(gpu)}) only")
+    model = F.MODEL
+    ok(f"the published checkpoint ({F.DOWNLOAD_GB:.1f} GB), run by strata-ink2")
+    tag = fam["tag"] + model
+    vram_mib = float(gpu.get("vram_gb", 0.0)) * 1024
+    display = False if hip else gpu_drives_display(gpu)
+    # the VRAM kept free for other programs: the person's own number, else what a card that drives the screen needs (#779), else none (the engine
+    # keeps its own margin for what it allocates after the experts)
+    reserve = a.vram_reserve_mib if a.vram_reserve_mib is not None else (DISPLAY_RESERVE_MIB if display else 0)
+    used = 0.0 if hip else gpu_used_mib(gpu)           # a desktop's VRAM now: the offload's pools are sized from what is free at start
+    rec_ctx = F.recommended_context(vram_mib, reserve, used)
+    if a.context:
+        ctx = a.context
+    else:
+        say()
+        say("  Context length = how much text the model can see at once. Its cache takes "
+            f"{F.kv_bytes_per_token(True) * 32768 / 2**30:.1f} GB of VRAM per 32K tokens:")
+        for i, c in enumerate(F.CONTEXTS, 1):
+            say(f"  {i}) {c // 1024}K tokens" + ("   (every expert fits on your GPU)" if F.resident_fits(vram_mib, c, reserve) else "")
+                + ("   (recommended for your GPU)" if c == rec_ctx else ""))
+        ctx = F.CONTEXTS[int(ask("Context?", [str(i) for i in range(1, len(F.CONTEXTS) + 1)], str(F.CONTEXTS.index(rec_ctx) + 1), a.yes)) - 1]
+    ok(f"context: {ctx} tokens")
+    _, avx2, _ = cpu_info()
+    threads = ink2_cpu_threads() if avx2 and not is_arm64() else None   # the engine's CPU experts need AVX2 + FMA + F16C on x86
+    if F.resident_fits(vram_mib, ctx, reserve):
+        ok("every expert fits on the card: they stay there, with the draft layer (mtp.safetensors) for faster answers")
+    else:
+        kv = F.offload_kv(vram_mib, reserve, used, ctx)   # the conversation memory's format
+        room = F.offload_room_mib(vram_mib, ctx, used, kv)  # what a reserve can take with the expert pools at the engine's minimum
+        if room < 0:
+            confirm_risk(f"a {vram_mib / 1024:.0f} GB card ({used:.0f} MiB of it in use now) is too small for {fam['title']} at a {ctx // 1024}K "
+                         f"context: the engine needs about {-room} MiB more VRAM for its expert pools and may stop at start", bool(a.family), a.yes,
+                         f"the card is too small for {fam['title']} at a {ctx // 1024}K context",
+                         "choose a smaller context (--context 8192), or another model", "  Install it anyway?")
+            warn(f"installing {fam['title']} on a {vram_mib / 1024:.0f} GB card, as you chose")
+        elif reserve > room and a.vram_reserve_mib is None:
+            warn(f"only {room} MiB of VRAM can be kept free for other programs on this card at a {ctx // 1024}K context (not {reserve}): "
+                 "the engine's expert pools need the rest")
+            reserve = room
+        elif reserve > room:
+            warn(f"--vram-reserve-mib {reserve} leaves the engine's expert pools less than they need at a {ctx // 1024}K context (at most "
+                 f"{room} MiB can be kept free): it would stop at start. Kept as you chose")
+        ok(f"the card holds the most used experts and the others stay in RAM ({reserve} MiB of VRAM kept free for other programs); the "
+           f"conversation memory grows into the card as it is used" + (f" (8-bit, {kv}, to leave the experts room)" if kv != "f16" else ""))
+        if threads:
+            ok(f"CPU experts: {threads} threads per CPU socket compute the experts the card does not hold")
+        else:
+            warn("this CPU cannot run the engine's CPU experts (they need AVX2 on an x86 CPU): the experts the card does not hold are copied to it "
+                 "as they are needed, which is slower")
+        if ram < F.RAM_GB:
+            confirm_risk(f"the experts the card does not hold stay in RAM: {fam['title']} needs about {F.RAM_GB} GB of RAM here, this PC has "
+                         f"{ram:.0f} GB, so it may not start", bool(a.family), a.yes, f"{fam['title']} needs about {F.RAM_GB} GB of RAM on this card",
+                         f"--family {family} --model {model} --yes installs it anyway", "  Install it anyway?")
+            warn(f"installing {fam['title']} with {ram:.0f} GB of RAM, as you chose")
+        if display and a.vram_reserve_mib is None:
+            say("  This card drives a display, so VRAM is kept free for it (--vram-reserve-mib N to change how much)")
+    ok("images: on (the engine reads pictures itself; nothing is loaded for them until the first one)")
+    if a.vision in ("no", "none"):
+        warn(f"--vision {a.vision}: {fam['title']}'s engine reads pictures itself, there is nothing to turn off (no download, no memory until a picture)")
+    cache_mib, spare = F.conversation_cache_mib(ram, not F.resident_fits(vram_mib, ctx, reserve))
+    if cache_mib:
+        ok(f"conversation cache: {cache_mib} MiB of RAM (an agent's next turn reads only what is new)")
+    else:
+        warn(f"conversation cache: off - {spare:.1f} GB of RAM are left beside the model and the system, less than the "
+             f"{F.CACHE_MIB[-1] // 1024 + F.CACHE_SPARE_MIN_GIB:.1f} GB it needs; every turn of an agent re-reads its whole conversation")
+    if a.rope_scaling or a.rope_scale or a.kv or a.resident_budget_gib is not None or a.low_ram not in (None, "auto") or getattr(a, "parallel", None):
+        warn(f"--rope-scaling / --kv / --resident-budget-gib / --low-ram / --parallel are other models' settings: {fam['title']} does not use them")
+    own = bool(a.gguf_dir)                             # --gguf-dir: a folder that already holds the checkpoint (checked, never changed)
+    folder = Path(a.gguf_dir) if own else Path(a.models_dir) / tag
+    left = sum(size for n, (size, _) in F.FILES.items() if not ((folder / n).is_file() and done(folder / n))) / 1e9
+    if not own and left and free_gb(folder) < left:
+        fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free_gb(folder):.0f} GB free", "use --models-dir on a bigger drive")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the Inkling-2-Mini engine")
+    exe, lib_dirs = ink2_build(gpu, a.yes, hip=hip, amd=amd)
+
+    step(5, f"downloading {fam['title']}")
+    for name, (size, sha) in F.FILES.items():
+        dst = folder / name
+        if own:
+            if not dst.is_file():
+                fail(f"{dst} is missing", f"put the published {name} in {folder}, or drop --gguf-dir to download it")
+        else:
+            download(hf(F.REPO) + name, dst)
+        verify_sha256(dst, size, sha, own=own)
+    ok(f"model files: {folder}")
+
+    step(6, "preparing the model for Strata")
+    data, _ = data_folder_for(a)
+    tok = ink2_tokenizer(folder, data / "packs" / tag.lower())
+    ok(f"tokenizer: {tok}")
+
+    step(7, "writing the start script")
+    args = F.engine_args(str(folder), ctx, vram_mib, reserve, threads, used, cache_mib)
+    cfg = {"exe": str(exe), "args": args, "cwd": str(ROOT), "tokenizer": str(tok), "model_name": F.NAME, "arch": F.ARCH,
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
+    if hip:
+        cfg["backend"] = "hip"
+    if gpu.get("count", 1) > 1 or a.gpu is not None:
+        cfg["gpu"] = gpu["index"]
+        cfg["gpus_asked"] = True
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Next time:        just run ./setup.sh (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
+
+
+def inkling_folder(a) -> Path:
+    if getattr(a, "gguf_dir", None):
+        return Path(a.gguf_dir)
+    return Path(getattr(a, "models_dir", None) or (home() / "models")) / inkling_family.FAMILY
+
+
+def inkling_offered(a=None) -> bool:
+    try:
+        if inkling_family.sources():
+            return True
+        return bool(a is not None and inkling_family.local_files(inkling_folder(a)))
+    except Exception:                                  # noqa: BLE001
+        return False
+
+
+def inkling_pc(gpu, ram) -> tuple:
+    """(vram_gib or None, ram_gib, unified, igpu, arch) for strata_control/inkling_fit.py."""
+    g = gpu or {}
+    arch = str(g.get("arch") or "").lower()
+    name = str(g.get("name") or "")
+    big_uma = inkling_fit.is_big_uma_arch(arch, name)
+    igpu = bool(inkling_fit.is_igpu_arch(arch) or (g.get("integrated") and not big_uma and not g.get("uma") and not g.get("unified")))
+    if g.get("unified_gb"):
+        return None, float(g["unified_gb"]), True, igpu, arch
+    if big_uma or g.get("uma") or g.get("unified") or igpu:
+        v = float(g.get("vram_gb") or 0.0)
+        pool = float(ram) if (igpu or v <= 0.0) else max(float(ram), v / inkling_fit.GIB_TO_GB)
+        return None, pool, True, igpu, arch
+    return float(g.get("vram_gb") or 0.0), float(ram), False, False, arch
+
+
+def inkling_menu_lines(vram_gib, ram_gib, unified, ctx=None, vision=inkling_family.DEFAULT_VISION, *, igpu=False, arch=None) -> list:
+    rec = inkling_fit.recommend(vram_gib, ram_gib, unified, ctx, vision, igpu=igpu, arch=arch)["build"]
+    words = {
+        "full_vram": "100% GPU/UMA resident",
+        "ram_vram_zero_ssd": "fits in VRAM + RAM (zero SSD spill)",
+        "near_resident_ssd": "fits, a few cold experts stream from SSD",
+        "cross_tier_ssd": "streams experts from SSD: slower",
+    }
+    out = []
+    for r in inkling_fit.rows(vram_gib, ram_gib, unified, ctx, vision):
+        out.append((r["build"], f"{r['build']:7s} {inkling_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.1f} GB   <- {words[r['mode']]}"
+                    + ("   (recommended)" if r["build"] == rec else "")))
+    return out
+
+
+def inkling_have(a, dst: Path) -> bool:
+    if not dst.is_file():
+        return False
+    if done(dst) or bool(getattr(a, "gguf_dir", None)):
+        return True
+    pin = inkling_family.FILES.get(dst.name) or inkling_family.TOKENIZER_FILES.get(dst.name)
+    return bool(pin and dst.stat().st_size == pin[0] and not dst.with_name(dst.name + ".part").exists())
+
+
+def inkling_verify(dst: Path, name: str, own: bool) -> None:
+    pin = inkling_family.FILES.get(name) or inkling_family.TOKENIZER_FILES.get(name)
+    if not pin:
+        return
+    size, sha = pin
+    if sha:
+        verify_sha256(dst, size, sha, own=own)
+        return
+    got = dst.stat().st_size if dst.exists() else -1
+    if size and got != size:
+        fail(f"{name} is {got:,} bytes, not the {size:,} this Strata expects", "download it again (the file there may have changed)")
+    if not done(dst):
+        mark(dst)
+
+
+def inkling_fetch(a, name: str, folder: Path, own: bool) -> Path:
+    dst = folder / name
+    if inkling_have(a, dst):
+        ok(f"{name} already downloaded")
+        inkling_verify(dst, name, own)
+        return dst
+    if own:
+        fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
+    srcs = inkling_family.sources()
+    if not srcs:
+        fail(f"no download source for {name} is configured", f"put the file in {folder} (or set STRATA_INKLING_SOURCE) and run this again")
+    last = None
+    for i, src in enumerate(srcs):
+        urls = inkling_family.urls_for(name, src)
+        if not urls:
+            continue
+        try:
+            download(urls[0], dst, name)
+            inkling_verify(dst, name, own)
+            return dst
+        except SystemExit as e:
+            last = e
+            if i + 1 >= len(srcs):
+                raise
+            warn(f"{name}: that source did not work; trying the next one")
+    if last is not None:
+        raise last
+    fail(f"no source lists {name}")
+
+
+def inkling_tokenizer_dir(a, model: Path, folder: Path, out: Path, engine: Path | None, own: bool) -> Path | None:
+    """Build serve's o200k tokenizer directory from Section 0 manifest, --export-tokenizer, or tokenizer.json alongside the weights."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import inkling_tokenizer
+    if (out / "vocab.json").is_file() and (out / "chat_template.jinja").is_file():
+        return out
+    tok_json = folder / inkling_family.TOKENIZER_FILE
+    tmpl_file = folder / inkling_family.CHAT_TEMPLATE_FILE
+    # 1. Try reading Section 0 manifest directly (uses embedded chat_template + tokenizer_json or companion tokenizer.json)
+    try:
+        manifest = inkling_tokenizer.read_manifest(model)
+        if manifest.get("tokenizer_json") is None and not tok_json.is_file() and not own:
+            tok_json = inkling_fetch(a, inkling_family.TOKENIZER_FILE, folder, own)
+        inkling_tokenizer.convert_manifest(manifest, out, tokenizer_json_path=tok_json if tok_json.is_file() else None)
+        return out
+    except RuntimeError:
+        pass
+    # 2. Try companion HF files (tokenizer.json + chat_template.jinja) directly (no zstd needed)
+    if not tok_json.is_file() and not own:
+        try:
+            tok_json = inkling_fetch(a, inkling_family.TOKENIZER_FILE, folder, own)
+        except SystemExit:
+            pass
+    if not tmpl_file.is_file() and not own:
+        try:
+            tmpl_file = inkling_fetch(a, inkling_family.CHAT_TEMPLATE_FILE, folder, own)
+        except SystemExit:
+            pass
+    if tok_json.is_file() and tmpl_file.is_file():
+        inkling_tokenizer.convert_files(tok_json, tmpl_file, out)
+        return out
+    # 3. Fallback to strata-inkling --export-tokenizer
+    if engine is not None and Path(engine).is_file():
+        raw = out.with_name(out.name + "-export")
+        raw.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        var = "PATH" if WIN else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+        eng_dir = str(Path(engine).resolve().parent)
+        env[var] = os.pathsep.join([eng_dir, env[var]]) if env.get(var) else eng_dir
+        run([str(engine), "--export-tokenizer", str(model), str(raw)], env=env)
+        src_tok = (raw / "tokenizer.hf.json") if (raw / "tokenizer.hf.json").is_file() else tok_json
+        src_tpl = (raw / "chat_template.jinja") if (raw / "chat_template.jinja").is_file() else tmpl_file
+        if src_tok.is_file() and src_tpl.is_file():
+            inkling_tokenizer.convert_files(src_tok, src_tpl, out)
+            return out
+    return None
+
+
+def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for Thinking Machines Inkling-2-Mini (.strata v1.1, strata-inkling shape engine)."""
+    fam = INKLING_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    ok(f"model: {fam['title']}")
+    say(f"  Its license: {fam['license']}")
+    if a.model == ink2_family.MODEL:                   # the official checkpoint: strata-ink2, its own installer
+        return install_ink2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    names = list(fam["models"])
+    if a.model and a.model not in names:
+        fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
+    vram_gib, ram_gib, unified, igpu, arch = inkling_pc(gpu, ram)
+    dual_gpus = [g for g in (multi or []) if g.get("vendor", "nvidia") == "nvidia"] if (not hip and not amd and not unified) else []
+    if len(dual_gpus) >= 2:
+        vram_gib = sum(float(g.get("vram_gb") or 0.0) for g in dual_gpus[:2])
+    vision = a.vision not in ("no", "none")
+    want_ctx = a.context or inkling_family.DEFAULT_CONTEXT
+    lines = inkling_menu_lines(vram_gib, ram_gib, unified, want_ctx, vision, igpu=igpu, arch=arch)
+    if ink2_offered(hip):                              # the official checkpoint: strata-ink2, its own installer (install_ink2)
+        lines.append((ink2_family.MODEL, f"{ink2_family.MODEL:7s} {INK2_ABOUT} (NVIDIA or AMD, Linux)"))
+    rec = inkling_fit.recommend(vram_gib, ram_gib, unified, want_ctx, vision, igpu=igpu, arch=arch)
+    say()
+    order = [b for b, _ in lines]
+    for i, (b, text) in enumerate(lines, 1):
+        say(f"  {i}) {text}")
+    model = a.model or order[int(ask("Which size?", [str(i) for i in range(1, len(order) + 1)], str(order.index(rec["build"]) + 1), a.yes)) - 1]
+    ok(f"size: {model}")
+    if model == ink2_family.MODEL:
+        return install_ink2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    tag = fam["tag"] + model
+    ctx = a.context or inkling_family.DEFAULT_CONTEXT
+    if not a.context:
+        ctxs = inkling_family.CONTEXTS
+        say()
+        say("  Context length = how much text the model can see at once (32K by default; up to 1M supported).")
+        for i, c in enumerate(ctxs, 1):
+            say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == inkling_family.DEFAULT_CONTEXT else ""))
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(inkling_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
+    placed = inkling_fit.place(model, vram_gib, ram_gib, unified, ctx, vision)
+    mode = inkling_fit.mode(placed)
+    if mode == "cross_tier_ssd":
+        warn(f"{model} exceeds this PC's memory: about {placed['ssd_gb']:.1f} GB stream from SSD ({rec['build']} fits better)")
+    ok(f"context: {ctx} tokens")
+    ok("images: " + ("on (Inkling-2-Mini-Vision.strata, 0.64 GB lossless BF16)" if vision else "off"))
+    folder = inkling_folder(a)
+    own = bool(getattr(a, "gguf_dir", None))
+    files = inkling_family.files_of(model, vision)
+    left = 0.0
+    for n in files:
+        p = folder / n
+        if not inkling_have(a, p):
+            part = p.with_name(p.name + ".part")
+            left += (inkling_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    if left and free_gb(folder) < left:
+        fail(f"not enough free disk space in {folder}: need ~{left:.1f} GB, {free_gb(folder):.1f} GB free",
+             ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the Inkling-2-Mini engine")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = inkling_family.SHAPE, fam["title"]
+    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    engine_program = None
+    if meta.get("component") != "missing":
+        engine_program = Path(eng) / inkling_family.EXE
+        ok(f"engine: {engine_program}")
+
+    step(5, f"downloading {fam['title']} {model}")
+    paths = {n: inkling_fetch(a, n, folder, own) for n in files}
+    ok(f"model file: {paths[files[0]]}")
+
+    step(6, "preparing the model for Strata")
+    data, _ = data_folder_for(a)
+    tokdir = inkling_tokenizer_dir(a, paths[files[0]], folder, data / "packs" / tag.lower() / "tokenizer", engine_program, own)
+    if tokdir is None:
+        warn("the tokenizer could not be extracted yet; run setup again once the engine or tokenizer.json is available")
+        tokdir = data / "packs" / tag.lower() / "tokenizer"
+    else:
+        ok(f"tokenizer: {tokdir}")
+
+    step(7, "writing the start script")
+    args = ["--native", str(paths[files[0]]), "--max-context", str(ctx)]
+    if vision:
+        args += ["--vision", str(paths[inkling_family.VISION_FILE])]
+    if len(dual_gpus) >= 2:
+        args += ["--gpus", "2"]
+    if not unified and len(dual_gpus) < 2:
+        args += ["--vram-experts-gb", f"{placed['vram_gb']:.2f}", "--ram-experts-gb", f"{placed['ram_gb']:.2f}"]
+    cfg = {
+        "exe": engine_exe(eng),
+        "args": args,
+        "cwd": str(ROOT),
+        "tokenizer": str(tokdir),
+        "model_name": f"{fam['name']}-{model.lower()}",
+        "arch": fam["arch"],
+        "log": str(home() / f"strata-{tag.lower()}.log"),
+        "lib_dirs": lib_dirs,
+        "port": port,
+        "drafting": inkling_family.DEFAULT_DRAFTER,
+        "parallel": inkling_family.DEFAULT_PARALLEL,
+    }
+    if hip:
+        cfg["backend"] = "hip"
+    elif sys.platform == "darwin":
+        cfg["backend"] = "metal"
+    elif a.backend == "sycl":
+        cfg["backend"] = "sycl"
+    if len(dual_gpus) >= 2:
+        cfg["gpu"] = [g["index"] for g in dual_gpus[:2]]
+        cfg["gpus_asked"] = True
+    elif gpu.get("count", 1) > 1 or a.gpu is not None:
+        cfg["gpu"] = gpu["index"]
+        cfg["gpus_asked"] = True
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
     if a.no_start:
         return 0
     return start(cfg_path, port)
@@ -10056,6 +11000,54 @@ def mac_control_setup(a) -> int:
     return 0
 
 
+def mac_hy4_setup(a) -> int:
+    """Tencent Hy4-Flash on a Mac (Apple Silicon, Metal): unified memory, strata-hy4 Metal component, no Flash-Next repack."""
+    from strata_control import mac_fit as MF
+    say("Strata - Tencent Hy4-Flash 220B-A12B on a Mac (Apple Silicon, Metal)")
+    step(1, "checking your Mac")
+    info = MF.mac_info()
+    ram = float(info["ram_gb"] or ram_gb())
+    ok(f"{info['chip']}, {ram:.0f} GB unified memory, macOS {info['macos'] or '?'}")
+    problems = MF.mac_problems(info, need_compiler=False)
+    for p in problems:
+        warn(p)
+    data, _ = data_folder_for(a)
+    if a.models_dir is None:
+        a.models_dir = str(data / "models")
+    free = free_gb(data if data.exists() else home())
+    ok(f"free disk: {free:.0f} GB at {data}")
+    if a.check:
+        return 1 if problems else 0
+    if problems:
+        fail(problems[0])
+    gpu = {"index": 0, "name": info["chip"], "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram, "uma": True, "count": 1}
+    return install_hy4_flash(a, a.family or hy4_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
+
+
+def mac_inkling_setup(a) -> int:
+    """Thinking Machines Inkling-2-Mini on a Mac (Apple Silicon, Metal): unified memory, strata-inkling Metal component."""
+    from strata_control import mac_fit as MF
+    say("Strata - Inkling-2-Mini on a Mac (Apple Silicon, Metal)")
+    step(1, "checking your Mac")
+    info = MF.mac_info()
+    ram = float(info["ram_gb"] or ram_gb())
+    ok(f"{info['chip']}, {ram:.0f} GB unified memory, macOS {info['macos'] or '?'}")
+    problems = MF.mac_problems(info, need_compiler=False)
+    for p in problems:
+        warn(p)
+    data, _ = data_folder_for(a)
+    if a.models_dir is None:
+        a.models_dir = str(data / "models")
+    free = free_gb(data if data.exists() else home())
+    ok(f"free disk: {free:.0f} GB at {data}")
+    if a.check:
+        return 1 if problems else 0
+    if problems:
+        fail(problems[0])
+    gpu = {"index": 0, "name": info["chip"], "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram, "uma": True, "count": 1}
+    return install_inkling2(a, a.family or inkling_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
+
+
 def main() -> int:
     try:                                               # the engine programs setup runs start no debugger on a user's machine (strata_control/childenv.py)
         from strata_control.childenv import quiet_crash_env
@@ -10074,20 +11066,25 @@ def main() -> int:
                                               and (not _peek("--family") or retired.is_name(_peek("--family")))):
         say("  " + retired.NOT_OFFERED)                # DeepSeek: no longer offered (strata_control/retired.py)
         return 2
-    if sys.platform == "darwin" and not CONTROL:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode) goes on below.
+    _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in HY4_FAMILIES["hy4-flash"]["models"])
+    _ink_ask = _peek("--family") in (*INKLING_FAMILIES, ink2_family.FAMILY) or bool(_peek("--model") and model_alias(_peek("--model")) in INKLING_FAMILIES["inkling-2-mini"]["models"])
+    if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, ink2_family.FAMILY: None}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
-                and not any(model_alias(_peek("--model")) in f["models"] for f in OWN_PATH_FAMILIES.values())):
+                and not any(model_alias(_peek("--model")) in f["models"] for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES}.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
         if _peek("--family") in FEED_UNAVAILABLE:
             fail(f"{FEED_UNAVAILABLE[_peek('--family')]['title']} is {FEED_UNAVAILABLE[_peek('--family')]['reason']}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES),
+    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + [ink2_family.FAMILY],
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
-                         "several requests at once with --parallel; docs/QWEN36.md)")
+                         "several requests at once with --parallel; docs/QWEN36.md), hy4-flash = Tencent Hy4-Flash (SQ-64 / SQ-96 / SQ-128), "
+                         "inkling-2-mini = Thinking Machines Inkling-2-Mini (SQ-20 / SQ-15 / SQ-10; official = the published checkpoint, "
+                         "NVIDIA or AMD cards on Linux, docs/MODELS.md), inkling2 = inkling-2-mini --model official")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
-                                                                       for m in f["models"])])))
+                                                                       for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
+                                                                       *(m for f in INKLING_FAMILIES.values() for m in f["models"]), ink2_family.MODEL])))
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -10215,7 +11212,7 @@ def main() -> int:
                     help="the draft layer (MTP): off starts the model without it, which frees about 1 GB of graphics memory "
                          "for the expert cache and takes less RAM, at the price of speed; it is kept in the run config "
                          "(\"mtp\": false) and a later setup run does not undo it. on: back to the default")
-    ap.add_argument("--drafter", choices=["mtp", "dflash2"],
+    ap.add_argument("--drafter", choices=["mtp", "dflash2", "dfly2"],
                     help="which drafter this model will use. dflash2: the MTP draft layer's ~5 GB are not downloaded (the DFlash2 drafter is fetched by `strata drafting fetch`); "
                          "the arguments keep the --mtp folder so a later switch to the MTP works. mtp (the default): the draft layer is fetched as before. Nothing is written about it "
                          "in the run config: the choice is its \"drafting\" key")
@@ -10252,8 +11249,12 @@ def main() -> int:
     if getattr(a, "dsv41_package", None):              # DeepSeek's engine package: no longer offered (strata_control/retired.py)
         say("  " + retired.NOT_OFFERED)
         return 2
-    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES:
-        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in PREVIEW_FAMILIES.items()
+    if a.family == ink2_family.FAMILY:                 # --family inkling2: the official checkpoint's source of the Inkling family
+        if a.model and a.model != ink2_family.MODEL:
+            ap.error(f"--family {ink2_family.FAMILY} is the official checkpoint (--model {ink2_family.MODEL}); the SQ builds are --family {inkling_family.FAMILY}")
+        a.family, a.model = inkling_family.FAMILY, ink2_family.MODEL
+    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES:
+        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES}.items()
                                                               if a.model in d["models"]))
     if a.source:
         os.environ["STRATA_SOURCE"] = a.source
@@ -10261,8 +11262,13 @@ def main() -> int:
         return prepare_pack_only(a)
     if a.inspect:                                      # headers only: nothing is installed
         sys.exit(subprocess.run([sys.executable, str(ROOT / "tools" / "strata_inspect.py"), *a.inspect[:2]]).returncode)
-    if sys.platform == "darwin" and CONTROL:           # the app on a Mac: model files only; the Metal engine is a component
-        return mac_control_setup(a)
+    if sys.platform == "darwin":
+        if a.family in HY4_FAMILIES or (not a.family and a.model in HY4_FAMILIES["hy4-flash"]["models"]):
+            return mac_hy4_setup(a)
+        if a.family in INKLING_FAMILIES or (not a.family and a.model in INKLING_FAMILIES["inkling-2-mini"]["models"]):
+            return mac_inkling_setup(a)
+        if CONTROL:           # the app on a Mac: model files only; the Metal engine is a component
+            return mac_control_setup(a)
     if a.backend == "sycl":                            # Intel Arc: the app / Terminal's installer mode prepares the files and writes the config; a checkout builds from source
         if CONTROL:
             return intel_control_setup(a)
@@ -10301,7 +11307,8 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    say("Strata - " + (OWN_PATH_FAMILIES[a.family]["title"] if a.family in OWN_PATH_FAMILIES else "Qwen3.8-Flash-Next")
+    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES}
+    say("Strata - " + (_fams[a.family]["title"] if a.family in _fams else "Qwen3.8-Flash-Next")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
     if a.update or not (a.setup or a.model or a.family or a.check or a.no_start or a.calibrate or a.rollback_engine):
@@ -10634,9 +11641,11 @@ def main() -> int:
                 + family_menu_note(f, hip, gpu, avx2, avx512)
                 + (f"   (recommended for Strix Halo: {STRIX_HALO_MODEL})" if f == rec_fam and rec_fam != fams[0] else ""))
         rest = [*(f for f in OWN_PATH_FAMILIES if not OWN_PATH_FAMILIES[f].get("feed")),
-                *(f for f in OWN_PATH_FAMILIES if OWN_PATH_FAMILIES[f].get("feed")), *feed_late]
+                *(f for f in OWN_PATH_FAMILIES if OWN_PATH_FAMILIES[f].get("feed")), *feed_late,
+                *(f for f in HY4_FAMILIES if hy4_offered(a)),
+                *(f for f in INKLING_FAMILIES if inkling_offered(a) or ink2_offered(hip))]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
-            d = {**FAMILIES, **OWN_PATH_FAMILIES}[f]
+            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES}[f]
             say(f"  {j}) {cyan}{d['title']:20s}{reset} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
@@ -10648,6 +11657,10 @@ def main() -> int:
                               str(allf.index(rec_fam) + 1), a.yes)) - 1]
     if family in OWN_PATH_FAMILIES:                    # Qwen3.6: its own engine path, its own steps 2-7
         return install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if family in HY4_FAMILIES:                         # Hy4-Flash: its own engine program (strata-hy4), its own files, its own steps 2-7
+        return install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if family in INKLING_FAMILIES:                     # Inkling-2-Mini: its own engine program (strata-inkling), its own files, its own steps 2-7
+        return install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     fam = FAMILIES[family]
     SHAPE_ENGINE.clear()
     if fam.get("shape"):                               # a feed model of its own shape: its own engine component (strata_control/shape_engine.py)

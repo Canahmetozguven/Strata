@@ -9,6 +9,7 @@
 #define NOMINMAX
 #endif
 #endif
+#include <cstdlib>
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
 // Do not let HIP's legacy macro corrupt libstdc++ attribute names.
@@ -24,6 +25,7 @@
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
 #define cudaDeviceGetAttribute hipDeviceGetAttribute
+#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
 #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
@@ -34,6 +36,7 @@
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
 #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
+#define cudaErrorUnknown hipErrorUnknown
 #define cudaError_t hipError_t
 #define cudaEventCreate hipEventCreate
 #define cudaEventCreateWithFlags hipEventCreateWithFlags
@@ -65,7 +68,7 @@
 #define cudaGraphLaunch hipGraphLaunch
 #define cudaGraphUpload hipGraphUpload
 #define cudaGraph_t hipGraph_t
-#define cudaHostAlloc hipHostMalloc
+#define cudaHostAlloc(...) (::strata::hip_compat::host_alloc(__VA_ARGS__))
 #if HIP_VERSION_MAJOR < 7
 #define cudaHostAllocDefault hipHostMallocDefault
 #define cudaHostAllocMapped hipHostMallocMapped
@@ -111,6 +114,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
 #define cudaSetDevice hipSetDevice
 #define cudaStreamBeginCapture hipStreamBeginCapture
+#define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #ifndef cudaStreamCaptureModeRelaxed
 #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
@@ -129,6 +133,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaStreamEndCapture hipStreamEndCapture
 #define cudaStreamIsCapturing hipStreamIsCapturing
 #define cudaStreamNonBlocking hipStreamNonBlocking
+#define cudaStreamPerThread hipStreamPerThread
 #define cudaStreamQuery hipStreamQuery
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamWaitEvent hipStreamWaitEvent
@@ -136,6 +141,25 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaSuccess hipSuccess
 
 namespace strata::hip_compat {
+inline bool mapped_coherent_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_MAPPED_COHERENT");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+}
+template <typename T>
+inline hipError_t host_alloc(T** pointer, size_t bytes, unsigned int flags = cudaHostAllocDefault) {
+#if defined(_WIN32)
+    // Windows WDDM: hipHostMallocMapped without hipHostMallocCoherent allocates cached host pages
+    // whose CPU writes and GPU PCIe reads/atomics do not snoop each other, causing doorbell hangs
+    // and stale y_miss reads.  STRATA_HIP_MAPPED_COHERENT=0 restores plain flags for diagnostics.
+    if ((flags & cudaHostAllocMapped) != 0u && mapped_coherent_enabled()) {
+        flags |= hipHostMallocCoherent;
+    }
+#endif
+    return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, flags);
+}
 template <typename T>
 inline hipError_t malloc_host(T** pointer, size_t bytes) {
     return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, hipHostMallocDefault);
@@ -154,7 +178,14 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
     return hipGraphInstantiate(exec, graph, error, log, size);
 }
 #define __trap() __builtin_trap()   // the compiled-out sm_80 paths (never selected on AMD)
+#if defined(__HIP_STREAM_PER_THREAD)
+#define cudaMemcpyToSymbol(symbol, ...) hipMemcpyToSymbol(static_cast<const void*>(&(symbol)), __VA_ARGS__)
+#define cudaMemcpyToSymbolAsync(symbol, ...) hipMemcpyToSymbolAsync(static_cast<const void*>(&(symbol)), __VA_ARGS__)
+#define cudaMemcpyFromSymbol(dst, symbol, ...) hipMemcpyFromSymbol(dst, static_cast<const void*>(&(symbol)), __VA_ARGS__)
+#else
 #define cudaMemcpyToSymbol(symbol, ...) hipMemcpyToSymbol(HIP_SYMBOL(symbol), __VA_ARGS__)
+#define cudaMemcpyToSymbolAsync(symbol, ...) hipMemcpyToSymbolAsync(HIP_SYMBOL(symbol), __VA_ARGS__)
 #define cudaMemcpyFromSymbol(dst, symbol, ...) hipMemcpyFromSymbol(dst, HIP_SYMBOL(symbol), __VA_ARGS__)
+#endif
 
 #include "intrinsics.hpp"
