@@ -2269,6 +2269,7 @@ bool g_unembed_guard = true;                         // INK2_UNEMBED_GUARD=0: no
 double g_unembed_slow_ms = 8.0;                      // INK2_UNEMBED_SLOW_MS: the product counts as slow above this (VRAM-resident: ~1-2 ms)
 bool g_unembed_host = false;                         // INK2_UNEMBED_HOST: the matrix was put into pinned host memory on purpose (never cudaFree it)
 int g_audit_every = 0;                               // INK2_SERVE_AUDIT_EVERY=N: also audit after every N-th request
+int g_fa_nqt = 2;                                    // INK2_FA_NQT=1|2|3: query tiles of 16 per block of the fused prefill attention
 int g_gate_ks = 18;                                  // INK2_GATE_SPLITK=n: K split of the message gates' down product in the prefill (1: one GEMM; must divide 2H)
 constexpr int GATE_KS_MAX = 18;
 bool g_serve_stats = false;                           // INK2_SERVE_STATS=1: per-request statistics on stderr in --serve
@@ -3182,7 +3183,9 @@ void attention_b(const Layer& Y, Slot& S, const float* xq, int sq, const float* 
         fp.sink = P + OFF_SINK; fp.sink_s1 = np; fp.out = dst;
         fp.T = T; fp.pos0 = pos0; fp.window = S.full ? 0 : WINDOW; fp.H = NQ; fp.Hkv = NKV; fp.extent = EXTENT;
         fp.scale = 0.08838834764831845f;   // 1 / sqrt(HD)
-        inkfa::relpos_fa_i8<NREP, 2><<<dim3((T + 31) / 32, NKV), 32 * NREP * 2, inkfa::smem_bytes<NREP, 2>()>>>(fp);
+        if (g_fa_nqt == 1) inkfa::relpos_fa_i8<NREP, 1><<<dim3((T + 15) / 16, NKV), 32 * NREP * 1, inkfa::smem_bytes<NREP, 1>()>>>(fp);
+        else if (g_fa_nqt == 3) inkfa::relpos_fa_i8<NREP, 3><<<dim3((T + 47) / 48, NKV), 32 * NREP * 3, inkfa::smem_bytes<NREP, 3>()>>>(fp);
+        else inkfa::relpos_fa_i8<NREP, 2><<<dim3((T + 31) / 32, NKV), 32 * NREP * 2, inkfa::smem_bytes<NREP, 2>()>>>(fp);
 #else
         (void) dst;
 #endif
@@ -4215,12 +4218,102 @@ void print_sections(int c0) {
     std::fprintf(stderr, "[serve-gap] device ms per token: from the stamp before the graph launch to the graph's first kernel %.3f, from its last kernel to the stamp after it %.3f; GPU idle between one token's graph and the next %.3f\n", lat * f, tail * f, n > 1 ? idle / (1000.0 * (n - 1)) : 0.0);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// State snapshot for --serve (SAVE <path> / LOAD <path>): what the decode needs of the tokens fed so far (the KV rows of the global slots, the rings of the
+// sliding slots, the short-conv histories) plus the token list and the last logits, so that a long prompt is not prefilled again after a restart (a 1M prefill
+// takes much longer than reading its 18 GB of KV from disk).  Raw dump behind a small header; a LOAD that does not match this engine's layout (kv format,
+// chunk size, slot count) or that fails half way leaves the history empty, so the next request prefills from scratch.
+struct SnapHdr {
+    char magic[8];
+    uint32_t nslot, kvm, ctx, hr, vocab, nhist, ring_extra, pad;
+};
+size_t snap_kv_row() { return (size_t) KVD * (E.kvm == 0 ? 4 : E.kvm == 1 ? 2 : 1); }
+size_t snap_sc_row() { return (size_t) (KVD / KVG) * 2; }
+struct SnapSec { void* dev; size_t bytes; };
+std::vector<SnapSec> snap_sections(size_t nhist) {
+    std::vector<SnapSec> v;
+    for (int s = 0; s < NCALLS; ++s) {
+        Slot& S = E.S[s];
+        const size_t rows = S.full ? std::min((size_t) S.cap, nhist) : (size_t) S.cap;   // global slots: row = position
+        v.push_back({S.K, rows * snap_kv_row()});
+        v.push_back({S.V, rows * snap_kv_row()});
+        if (E.kvm >= 2) { v.push_back({S.ksc, rows * snap_sc_row()}); v.push_back({S.vsc, rows * snap_sc_row()}); }
+        v.push_back({S.khist, (size_t) HR * KVD * 4});
+        v.push_back({S.vhist, (size_t) HR * KVD * 4});
+        v.push_back({S.ahist, (size_t) HR * H * 4});
+        v.push_back({S.mhist, (size_t) HR * H * 4});
+    }
+    return v;
+}
+constexpr size_t SNAP_STAGE = 64u << 20;
+std::string snap_save(const std::string& path, const std::vector<int>& hist, const vec& last_logits, size_t& nbytes) {
+    if (hist.empty() || last_logits.size() != (size_t) VOCAB) return "nothing to save (no request has been processed yet)";
+    CK(cudaDeviceSynchronize());
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return "cannot open " + path + " for writing";
+    SnapHdr h{};
+    std::memcpy(h.magic, "INK2SNP1", 8);
+    h.nslot = NCALLS; h.kvm = (uint32_t) E.kvm; h.ctx = (uint32_t) E.ctx; h.hr = HR; h.vocab = VOCAB; h.nhist = (uint32_t) hist.size(); h.ring_extra = (uint32_t) PF_RING_EXTRA;
+    bool ok = std::fwrite(&h, sizeof h, 1, f) == 1 && std::fwrite(hist.data(), 4, hist.size(), f) == hist.size() &&
+              std::fwrite(last_logits.data(), 4, last_logits.size(), f) == last_logits.size();
+    nbytes = sizeof h + hist.size() * 4 + last_logits.size() * 4;
+    void* stage = nullptr;
+    CK(cudaHostAlloc(&stage, SNAP_STAGE, cudaHostAllocDefault));
+    for (const SnapSec& sec : snap_sections(hist.size())) {
+        for (size_t off = 0; ok && off < sec.bytes; off += SNAP_STAGE) {
+            const size_t n = std::min(SNAP_STAGE, sec.bytes - off);
+            CK(cudaMemcpy(stage, static_cast<char*>(sec.dev) + off, n, cudaMemcpyDeviceToHost));
+            ok = std::fwrite(stage, 1, n, f) == n;
+            nbytes += n;
+        }
+    }
+    CK(cudaFreeHost(stage));
+    ok = (std::fclose(f) == 0) && ok;
+    return ok ? std::string() : "write to " + path + " failed (disk full?)";
+}
+std::string snap_load(const std::string& path, std::vector<int>& hist, vec& last_logits, size_t& nbytes) {
+    hist.clear();   // any failure below leaves the slots in an unknown state: the next request prefills from scratch
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return "cannot open " + path;
+    SnapHdr h{};
+    if (std::fread(&h, sizeof h, 1, f) != 1 || std::memcmp(h.magic, "INK2SNP1", 8) != 0) { std::fclose(f); return "not a snapshot file"; }
+    if (h.nslot != (uint32_t) NCALLS || h.kvm != (uint32_t) E.kvm || h.hr != (uint32_t) HR || h.vocab != (uint32_t) VOCAB || h.ring_extra != (uint32_t) PF_RING_EXTRA) {
+        std::fclose(f);
+        return "the snapshot was made with another KV format or chunk size (kv mode " + std::to_string(h.kvm) + ", ring extra " + std::to_string(h.ring_extra) + ")";
+    }
+    if (h.nhist == 0 || h.nhist >= (uint32_t) E.ctx) { std::fclose(f); return "the snapshot holds " + std::to_string(h.nhist) + " tokens; this engine's context is " + std::to_string(E.ctx); }
+    std::vector<int> th(h.nhist);
+    vec tl(VOCAB);
+    if (std::fread(th.data(), 4, th.size(), f) != th.size() || std::fread(tl.data(), 4, tl.size(), f) != tl.size()) { std::fclose(f); return "snapshot truncated (header)"; }
+    nbytes = sizeof h + th.size() * 4 + tl.size() * 4;
+    CK(cudaDeviceSynchronize());
+    void* stage = nullptr;
+    CK(cudaHostAlloc(&stage, SNAP_STAGE, cudaHostAllocDefault));
+    bool ok = true;
+    for (const SnapSec& sec : snap_sections(h.nhist)) {
+        for (size_t off = 0; ok && off < sec.bytes; off += SNAP_STAGE) {
+            const size_t n = std::min(SNAP_STAGE, sec.bytes - off);
+            ok = std::fread(stage, 1, n, f) == n;
+            if (ok) CK(cudaMemcpy(static_cast<char*>(sec.dev) + off, stage, n, cudaMemcpyHostToDevice));
+            nbytes += n;
+        }
+        if (!ok) break;
+    }
+    CK(cudaFreeHost(stage));
+    std::fclose(f);
+    if (!ok) return "snapshot truncated";
+    hist = std::move(th);
+    last_logits = std::move(tl);
+    return std::string();
+}
+
 int main(int argc, char** argv) {
     g_prof = std::getenv("INK2_PROF") != nullptr;
     if (const char* r = std::getenv("INK2_ABL")) g_abl = std::atoi(r);
     g_attn_old = std::getenv("INK2_ATTN_OLD") != nullptr;
     g_serve_stats = std::getenv("INK2_SERVE_STATS") != nullptr;
     g_fast_host = std::getenv("INK2_DECODE_SYNC") == nullptr;
+    if (const char* r = std::getenv("INK2_FA_NQT")) g_fa_nqt = std::atoi(r);
     if (const char* r = std::getenv("INK2_GATE_SPLITK")) g_gate_ks = std::max(1, std::min(GATE_KS_MAX, std::atoi(r)));
     g_sec = g_serve_stats && std::getenv("INK2_DEC_SECTIONS") != nullptr;
     if (const char* r = std::getenv("INK2_SERVE_AUDIT_EVERY")) g_audit_every = std::atoi(r);
@@ -4510,6 +4603,17 @@ int main(int argc, char** argv) {
                 q.pop_front();
             }
             if (line == "QUIT") break;
+            if (line.rfind("SAVE ", 0) == 0 || line.rfind("LOAD ", 0) == 0) {   // state snapshot (see snap_save): SAVED / LOADED <tokens> <bytes> <ms>
+                const bool is_save = line[0] == 'S';
+                size_t nbytes = 0;
+                const double w0 = now_ms();
+                const std::string err = spec ? std::string("snapshots are not supported with --spec")
+                                             : is_save ? snap_save(line.substr(5), hist, last_logits, nbytes) : snap_load(line.substr(5), hist, last_logits, nbytes);
+                if (!err.empty()) std::printf("ERR %s\n", err.c_str());
+                else std::printf("%s %zu %zu %.0f\n", is_save ? "SAVED" : "LOADED", hist.size(), nbytes, now_ms() - w0);
+                std::fflush(stdout);
+                continue;
+            }
             if (line.rfind("GEN ", 0) != 0) { std::printf("ERR unsupported command\n"); std::fflush(stdout); continue; }
             stop.store(false);
             std::vector<std::string> f;
