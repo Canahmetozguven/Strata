@@ -2270,6 +2270,29 @@ double g_unembed_slow_ms = 8.0;                      // INK2_UNEMBED_SLOW_MS: th
 bool g_unembed_host = false;                         // INK2_UNEMBED_HOST: the matrix was put into pinned host memory on purpose (never cudaFree it)
 int g_audit_every = 0;                               // INK2_SERVE_AUDIT_EVERY=N: also audit after every N-th request
 bool g_serve_stats = false;                           // INK2_SERVE_STATS=1: per-request statistics on stderr in --serve
+// INK2_SERVE_STATS=1: per-token decode accounting for --serve (diagnostic for the slow decode states of results/slow_state): the GPU time of every
+// decode-graph launch (events), the shader clock (a one-thread probe kernel right after the graph: clock64 is a 20-bit counter, read over ~10 us
+// against the 100 MHz wall counter; a lone wave, so it shows the clock of the power state the card is in), and the host time of the rest of a step.
+struct TokProf {
+    static constexpr int MAXT = 2048;
+    bool on = false;
+    int n = 0;
+    cudaEvent_t ea[MAXT], eb[MAXT];
+    float* d_mhz = nullptr;
+    double wall_step = 0.0, wall_sample = 0.0;
+};
+TokProf g_tp;
+__global__ void k_clock_probe(float* out, int idx) {
+#ifdef STRATA_USE_HIP
+    const long long w0 = wall_clock64(), c0 = clock64();
+    long long w = w0;
+    while (w - w0 < 1000) w = wall_clock64();   // 10 us
+    const long long c1 = clock64();
+    out[idx] = (float) ((c1 - c0) & 0xFFFFF) * 100.0f / (float) (w - w0);   // MHz
+#else
+    out[idx] = 0.0f;
+#endif
+}
 float* g_h16_stat = nullptr;                         // INK2_H16_CHECK=1: largest fp16 product and count of overflow-range values (see kb_h16_to_f32)
 
 Engine E;
@@ -4173,7 +4196,14 @@ int main(int argc, char** argv) {
                 CK(cudaStreamEndCapture(cudaStreamPerThread, &g));
                 CK(cudaGraphInstantiate(&E.exec, g, 0));
             }
+            const bool tp = g_tp.on && g_tp.n < TokProf::MAXT;
+            if (tp) CK(cudaEventRecord(g_tp.ea[g_tp.n], cudaStreamPerThread));
             CK(cudaGraphLaunch(E.exec, cudaStreamPerThread));
+            if (tp) {
+                CK(cudaEventRecord(g_tp.eb[g_tp.n], cudaStreamPerThread));
+                k_clock_probe<<<1, 1, 0, cudaStreamPerThread>>>(g_tp.d_mhz, g_tp.n);
+                ++g_tp.n;
+            }
         }
         if (want_logits) CK(cudaMemcpy(logits.data(), E.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
     };
@@ -4374,16 +4404,28 @@ int main(int argc, char** argv) {
                 }, &stop);
                 if (stop.load() && std::strcmp(finish, "stop") != 0) finish = "cancel";
             }
+            if (g_serve_stats) {   // per-token accounting (see TokProf)
+                if (!g_tp.d_mhz) {
+                    CK(cudaMalloc(&g_tp.d_mhz, TokProf::MAXT * sizeof(float)));
+                    for (int i = 0; i < TokProf::MAXT; ++i) { CK(cudaEventCreate(&g_tp.ea[i])); CK(cudaEventCreate(&g_tp.eb[i])); }
+                }
+                CK(cudaMemset(g_tp.d_mhz, 0, TokProf::MAXT * sizeof(float)));
+                g_tp.on = !spec; g_tp.n = 0; g_tp.wall_step = g_tp.wall_sample = 0.0;
+            }
             for (int k = 0; k < (spec ? 0 : max_new); ++k) {
                 if (stop.load()) { finish = "cancel"; break; }
+                const double q0 = now_ms();
                 const int next = sample(logits, s);
                 gen.push_back(next);
                 std::printf("T %d\n", next);
                 std::fflush(stdout);
+                const double q1 = now_ms();
+                g_tp.wall_sample += q1 - q0;
                 if (next == EOS_ID) { finish = "stop"; break; }
-                if (k + 1 < max_new) step(next, pos++, true);
+                if (k + 1 < max_new) { step(next, pos++, true); g_tp.wall_step += now_ms() - q1; }
             }
             const double t2 = now_ms();
+            g_tp.on = false;
             if (g_serve_stats) {   // INK2_SERVE_STATS=1: one stderr line per request (counters read outside the timed parts)
                 unsigned long long sfb_b = 0;
                 if (E.xhost) CK(cudaMemcpy(&sfb_b, E.fbytes, 8, cudaMemcpyDeviceToHost));
@@ -4392,6 +4434,24 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[serve] t=%.0f prompt=%zu new=%zu prefill_ms=%.0f decode_ms=%.0f gen=%zu decode_fetch_MB=%.1f (%.2f MB/token) prefill_streamed_MB=%.1f free_vram_MiB=%zu\n",
                              t2, pr.size(), pr.size() - start, t1 - t0, t2 - t1, gen.size(), (sfb_b - sfb_a) / 1e6,
                              gen.size() ? (sfb_b - sfb_a) / 1e6 / (double) gen.size() : 0.0, (PF.fbytes - spf_a) / 1e6, fr >> 20);
+                if (g_tp.n > 0) {   // GPU time of the decode graph per token, shader clock, host time
+                    double sum = 0.0, mn = 1e30, mx = 0.0;
+                    for (int i = 0; i < g_tp.n; ++i) {
+                        float ms = 0.0f;
+                        CK(cudaEventElapsedTime(&ms, g_tp.ea[i], g_tp.eb[i]));
+                        sum += ms; mn = std::min(mn, (double) ms); mx = std::max(mx, (double) ms);
+                    }
+                    std::vector<float> mhz(g_tp.n);
+                    CK(cudaMemcpy(mhz.data(), g_tp.d_mhz, (size_t) g_tp.n * sizeof(float), cudaMemcpyDeviceToHost));
+                    double cs = 0.0, cmn = 1e30, cmx = 0.0;
+                    int cn = 0;
+                    for (float v : mhz) if (v > 0.0f) { cs += v; cmn = std::min(cmn, (double) v); cmx = std::max(cmx, (double) v); ++cn; }
+                    const double ntok = (double) g_tp.n;
+                    std::fprintf(stderr, "[serve-tok] steps=%d  per step: whole %.2f ms (graph on the GPU %.2f, min %.2f max %.2f; rest %.2f)  "
+                                         "sample+print %.3f ms  shader clock %s %.0f MHz (min %.0f max %.0f)\n",
+                                 g_tp.n, g_tp.wall_step / ntok, sum / ntok, mn, mx, (g_tp.wall_step - sum) / ntok, g_tp.wall_sample / std::max(1.0, (double) gen.size()),
+                                 cn ? "mean" : "n/a", cn ? cs / cn : 0.0, cn ? cmn : 0.0, cn ? cmx : 0.0);
+                }
                 if (serve_req < 3 || (g_audit_every > 0 && serve_req % g_audit_every == 0)) {
                     char wb[48];
                     std::snprintf(wb, sizeof wb, "after request %d", serve_req);
