@@ -2269,6 +2269,8 @@ bool g_unembed_guard = true;                         // INK2_UNEMBED_GUARD=0: no
 double g_unembed_slow_ms = 8.0;                      // INK2_UNEMBED_SLOW_MS: the product counts as slow above this (VRAM-resident: ~1-2 ms)
 bool g_unembed_host = false;                         // INK2_UNEMBED_HOST: the matrix was put into pinned host memory on purpose (never cudaFree it)
 int g_audit_every = 0;                               // INK2_SERVE_AUDIT_EVERY=N: also audit after every N-th request
+int g_gate_ks = 18;                                  // INK2_GATE_SPLITK=n: K split of the message gates' down product in the prefill (1: one GEMM; must divide 2H)
+constexpr int GATE_KS_MAX = 18;
 bool g_serve_stats = false;                           // INK2_SERVE_STATS=1: per-request statistics on stderr in --serve
 bool g_fast_host = true;                             // INK2_DECODE_SYNC=1: the old host side of a decode step (pageable copies, blocking logits copy)
 // INK2_SERVE_STATS=1: per-token decode accounting for --serve (diagnostic for the slow decode states of results/slow_state): the GPU time of every
@@ -2924,6 +2926,7 @@ struct Prefill {
     const uint8_t** dtab[2];
     std::vector<int> nonres[NL];   // per layer, the experts not in the pools (refreshed at each prefill call)
     size_t fbytes = 0;
+    float* gpart = nullptr;   // split-K partial sums of the gate down product [GATE_KS_MAX][T][GATE_RANK]
     // speculative decoding (--spec): per chunk row, the drafter's target features [T][4][H] (h entering layer visits
     // 5, 23, 41, final normed output); verify mode: per-row greedy token into am[T] instead of the last row's logits
     float* feat = nullptr;
@@ -2953,6 +2956,7 @@ void alloc_prefill() {
     PF.kc = dfloats(T * KVD); PF.vc = dfloats(T * KVD); PF.att = dfloats(((T + 63) / 64 * 64) * QD);
     PF.attn_out = dfloats(TH); PF.att2 = dfloats(TH); PF.r = dfloats(TH); PF.m = dfloats(TH); PF.mn = dfloats(TH);
     PF.moe = dfloats(TH); PF.y2 = dfloats(TH); PF.cat = dfloats(2 * TH); PF.gdown = dfloats(T * GATE_RANK);
+    if (g_gate_ks > 1) PF.gpart = dfloats((size_t) g_gate_ks * T * GATE_RANK);
     PF.gfg = dfloats(2 * TH); PF.rl = dfloats(T * NE); PF.wts = dfloats(T * TOPK);
     // One region, phases with disjoint lifetimes (saves ~217 KB per chunk token, 445 MB at chunk 2048):
     //   attention: P [T][np_max], rel [T][NQ][EXTENT];  MoE: gu [T*TOPK][2FF] then ey (same rows, H = 2FF) after the
@@ -3073,11 +3077,40 @@ void gemm(const DMat& W, const float* X, int ldx, float* Y, int ldy, int T) {
     sgemm(wf32(W), W.n, W.k, X, ldx, Y, ldy, T);
 }
 
+// Y[t][j] = sum over the KS partial products, in index order (deterministic)
+__global__ void kb_sum_parts(const float* __restrict__ part, float* __restrict__ y, int ldy, int ks, int n, int T) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * T) return;
+    const int t = i / n, j = i - t * n;
+    float s = part[i];
+    for (int k = 1; k < ks; ++k) s += part[(size_t) k * n * T + i];
+    y[(size_t) t * ldy + j] = s;
+}
+// the gate's down product has 64 outputs and K = 2H = 4608: as one SGEMM it fills a fraction of the card (1.7 TFLOP/s measured at T = 2048).
+// Split along K into KS strided-batched SGEMMs and sum the partials in a fixed order (fp32 either way; the order of the sum differs).
+void gemm_gate_down(const DMat& W, const float* X, int ldx, float* Y, int ldy, int T) {
+    if (T <= SMALL_T || g_gate_ks <= 1 || !PF.gpart || W.k % g_gate_ks) { gemm(W, X, ldx, Y, ldy, T); return; }
+    const float one = 1.0f, zero = 0.0f;
+    const int ks = g_gate_ks, Kc = W.k / ks;
+    if (cublasSgemmStridedBatched(PF.cb, CUBLAS_OP_T, CUBLAS_OP_N, W.n, T, Kc, &one, wf32(W), W.k, (long long) Kc, X, ldx, (long long) Kc, &zero, PF.gpart, W.n,
+                                  (long long) W.n * T, ks) != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "cublasSgemmStridedBatched failed (%d x %d x %d, %d batches)\n", W.n, T, Kc, ks);
+        std::exit(1);
+    }
+    kb_sum_parts<<<(unsigned) ((W.n * T + 255) / 256), 256>>>(PF.gpart, Y, ldy, ks, W.n, T);
+}
+
+void prof_lap(int sec);
 void message_gate_b(const Gate& g, const float* x, int sx, const float* m, int sm, const float* nw, float* yn, int T) {
+    prof_lap(5);
     kb_rms2<<<dim3(2, T), 512>>>(x, sx, m, sm, PF.cat);
-    gemm(g.down, PF.cat, 2 * H, PF.gdown, GATE_RANK, T);
+    prof_lap(13);
+    gemm_gate_down(g.down, PF.cat, 2 * H, PF.gdown, GATE_RANK, T);
+    prof_lap(14);
     gemm(g.fg, PF.gdown, GATE_RANK, PF.gfg, 2 * H, T);
+    prof_lap(15);
     kb_gate_mix_rms<<<T, 512>>>(x, sx, m, sm, PF.gfg, nw, yn);
+    prof_lap(16);
 }
 
 void conv_b(const float* x, int sx, float* hist, const float* w, const float* dw, float* y, int sy, int C, int T, int pos0) {
@@ -3221,13 +3254,16 @@ template <class F> void expert_parts(int l, bool partB, F launch) {
     }
 }
 
+void prof_lap(int sec);
 void moe_b(const Layer& Y, const float* x, float* out, int T, int pos0) {
+    prof_lap(5);
     gemm(Y.router, x, H, PF.rl, NE, T);
     if (E.rec_mode == 2)
         kb_router_forced<<<T, 32>>>(PF.rl, E.rec + ((size_t) g_slot * E.ctx + pos0) * TOPK, PF.ids, PF.wts);
     else
         k_router<<<T, NE>>>(PF.rl, Y.router_bias, PF.ids, PF.wts);
     kb_moe_plan<<<1, 1024>>>(PF.ids, T, PF.rows, PF.slot, PF.tile_e, PF.tile_r0, PF.ntiles, PF.eoff, PF.ecnt);
+    prof_lap(17);
     const Experts& X = Y.ex;
     const int l = int(&Y - E.L), nr = T * TOPK, maxt = nr / FM + NE;
     if (T <= SMALL_T) {   // offload: the verify's experts through the decode cache (T x TOPK ids), not the staging
@@ -3253,15 +3289,19 @@ void moe_b(const Layer& Y, const float* x, float* out, int T, int pos0) {
         // until the SwiGLU, then the fp16 act [nr][FF]
         half* ah = reinterpret_cast<half*>(PF.act);
         kb_gather_h<<<nr, 256>>>(x, PF.rows, ah);
+        prof_lap(18);
         expert_parts(l, false, [&](const uint8_t* const* t) {
             g<<<dim3(maxt_tc, 2 * FF / TN), 256>>>(ah, H, t, X.f13, PF.tile_e, PF.tile_r0, PF.ntiles, PF.eoff, PF.ecnt,
                                                    PF.gu, 2 * FF, H);
         });
+        prof_lap(19);
         kb_swiglu_h<<<(unsigned) (((size_t) nr * FF + 255) / 256), 256>>>(PF.gu, ah, nr);
+        prof_lap(20);
         expert_parts(l, true, [&](const uint8_t* const* t) {
             g<<<dim3(maxt_tc, H / TN), 256>>>(ah, FF, t, X.f2, PF.tile_e, PF.tile_r0, PF.ntiles, PF.eoff, PF.ecnt, PF.ey,
                                               H, FF);
         });
+        prof_lap(21);
     } else {
         auto g = X.nvfp4 ? kb_moe_gemm<true> : kb_moe_gemm<false>;
         expert_parts(l, false, [&](const uint8_t* const* t) {
@@ -3275,6 +3315,7 @@ void moe_b(const Layer& Y, const float* x, float* out, int T, int pos0) {
         });
     }
     kb_combine<<<dim3(H / 256, T), 256>>>(PF.ey, PF.slot, PF.wts, out);
+    prof_lap(22);
 }
 
 void copy_b(float* dst, const float* src, size_t n) { copy(dst, src, n); }
@@ -3283,12 +3324,15 @@ void add_b(const float* a, const float* b, float* y, size_t n) { kb_add<<<(unsig
 // layer_forward for T tokens: input PF.h, block states PF.B[0..nB) ([S][T][H]), output PF.out; msgs [T][4][H] or null
 // INK2_PROF=1: per-section wall time of the prefill layers (each probe synchronises, so overlap is lost: shares, not totals)
 bool g_prof = false;
-constexpr int PROF_N = 10;
+constexpr int PROF_N = 23;
 double g_prof_ms[PROF_N] = {0}, g_prof_last = 0;
-const char* const g_prof_name[PROF_N] = {"attnres/gates before attention", "attention: remainder (should be ~0)",
-                                         "residual + attnres before MoE", "MoE (router + experts + streaming)", "conv + residual after MoE", "other",
+const char* const g_prof_name[PROF_N] = {"message gates before attention", "attention: remainder (should be ~0)",
+                                         "message gate before MoE", "MoE (router + experts + streaming)", "conv + residual after MoE", "other",
                                          "attention: q/k/v projection GEMMs", "attention: clip, WHT, short convs, KV store, rel logits",
-                                         "attention: the attention kernel", "attention: WHT, gate multiply, output projection"};
+                                         "attention: the attention kernel", "attention: WHT, gate multiply, output projection",
+                                         "stack copy + attnres before attention", "attention: conv + residual + stack copies", "attnres before MoE (no message gate)",
+                                         "gate: rms2", "gate: down GEMM", "gate: fg GEMM", "gate: mix + rms",
+                                         "moe: router + plan", "moe: gather to fp16", "moe: expert GEMM gate/up", "moe: swiglu", "moe: expert GEMM down", "moe: combine"};
 void prof_lap(int sec) {
     if (!g_prof) return;
     cudaStreamSynchronize(cudaStreamPerThread);
@@ -3315,10 +3359,12 @@ void layer_forward_b(int l, Slot& S, int nB, const float* msgs, int T, int pos0)
     if (Y.full) {
         if (!msgs) {
             attnres(PF.B, nB + 1, Y.attn_query, 3, nullptr, Y.q_norm, Y.k_norm, Y.v_norm, PF.a, T);
+            prof_lap(10);
             xq = PF.a; xk = PF.a + H; xv = PF.a + 2 * H;
             sq = sk = sv = 3 * H;
         } else {
             attnres(PF.B, nB + 1, Y.attn_query, 3, PF.a, nullptr, nullptr, nullptr, nullptr, T);
+            prof_lap(10);
             message_gate_b(Y.gates[0], PF.a, 3 * H, msgs, 4 * H, Y.q_norm, PF.xq, T);
             message_gate_b(Y.gates[1], PF.a + H, 3 * H, msgs + H, 4 * H, Y.k_norm, PF.xk, T);
             message_gate_b(Y.gates[2], PF.a + 2 * H, 3 * H, msgs + 2 * H, 4 * H, Y.v_norm, PF.xv, T);
@@ -3327,9 +3373,11 @@ void layer_forward_b(int l, Slot& S, int nB, const float* msgs, int T, int pos0)
     } else if (!msgs) {
         if (l > 0) attnres(PF.B, nB + 1, Y.attn_query, 1, nullptr, Y.attn_norm, nullptr, nullptr, PF.xq, T);
         else k_rms<<<T, 512>>>(PF.h, Y.attn_norm, PF.xq, H);
+        prof_lap(10);
         xq = xk = xv = PF.xq;
     } else {
         attnres(PF.B, nB + 1, Y.attn_query, 1, PF.a, nullptr, nullptr, nullptr, nullptr, T);
+        prof_lap(10);
         message_gate_b(Y.gates[0], PF.a, H, msgs, 4 * H, Y.attn_norm, PF.xq, T);
         message_gate_b(Y.gates[1], PF.a, H, msgs + H, 4 * H, Y.attn_norm, PF.xk, T);
         message_gate_b(Y.gates[2], PF.a, H, msgs + 2 * H, 4 * H, Y.attn_norm, PF.xv, T);
@@ -3351,10 +3399,12 @@ void layer_forward_b(int l, Slot& S, int nB, const float* msgs, int T, int pos0)
         copy_b(stack_h, PF.r, ES);
         ns = nB + 1;
     }
+    prof_lap(11);
     if (!msgs) {
         attnres(PF.B, ns, Y.mlp_query, 1, nullptr, Y.mlp_norm, nullptr, nullptr, PF.mn, T);
     } else {
         attnres(PF.B, ns, Y.mlp_query, 1, PF.m, nullptr, nullptr, nullptr, nullptr, T);
+        prof_lap(12);
         message_gate_b(Y.gates[3], PF.m, H, msgs + 3 * H, 4 * H, Y.mlp_norm, PF.mn, T);
     }
     prof_lap(2);
@@ -4171,6 +4221,7 @@ int main(int argc, char** argv) {
     g_attn_old = std::getenv("INK2_ATTN_OLD") != nullptr;
     g_serve_stats = std::getenv("INK2_SERVE_STATS") != nullptr;
     g_fast_host = std::getenv("INK2_DECODE_SYNC") == nullptr;
+    if (const char* r = std::getenv("INK2_GATE_SPLITK")) g_gate_ks = std::max(1, std::min(GATE_KS_MAX, std::atoi(r)));
     g_sec = g_serve_stats && std::getenv("INK2_DEC_SECTIONS") != nullptr;
     if (const char* r = std::getenv("INK2_SERVE_AUDIT_EVERY")) g_audit_every = std::atoi(r);
     if (const char* r = std::getenv("INK2_UNEMBED_GUARD")) g_unembed_guard = std::atoi(r) != 0;
